@@ -1,0 +1,312 @@
+# Ansuz framework specification
+
+Version 0.1.0 · 2026-12-11 · MIT
+
+Ansuz is a Rust framework for one application that runs on desktop, web and terminal. It
+follows the "constraints in the codebase, not in prose" approach: every rule below names the
+mechanism that enforces it. Where nothing enforces a rule yet, the rule is listed under
+[Not enforced yet](#8-not-enforced-yet) rather than stated as fact.
+
+This document describes what the code does today. For the reasoning and the alternatives that were
+rejected, read [`ansuz-proposal.md`](ansuz-proposal.md). For diagrams, read
+[`architecture.md`](architecture.md).
+
+The words MUST, MUST NOT and SHOULD are used as in RFC 2119.
+
+## 1. Workspace
+
+| Crate | Role | Depends on (Ansuz) | External dependencies |
+| --- | --- | --- | --- |
+| `ansuz-core` | Headless core: `App`, `Effect`, `Screen`, typestate, parity | none | none |
+| `ansuz-ui` | Desktop and web adapter: capability guard, test harness | `ansuz-core` | none yet |
+| `ansuz-tui` | Terminal renderer for the `Screen` vocabulary | `ansuz-core` | none yet |
+| `ansuz-sync` | Opt-in offline queue and conflict resolution | `ansuz-core` | none |
+| `ansuz-backend` | Standalone service primitives: Sentinel, access rules | `ansuz-core` | none yet |
+| `ansuz-config` | Layered typed configuration | none | `figment`, `serde` |
+| `ansuz-data` | Optional data layer, migrations mandatory | none | `sea-orm`, `sea-orm-migration` |
+
+Workspace facts: edition 2024, resolver 3, `rust-version = 1.98`, licence MIT.
+
+Dependency rules, all checked by `cargo deny` (`deny.toml`) or by the verification command:
+
+- `ansuz-ui` and `ansuz-tui` MUST NOT depend on `ansuz-backend`. The verification command runs
+  `cargo tree -i ansuz-backend -p ansuz-ui -p ansuz-tui` and fails if either tree contains it.
+- Only `ansuz-config` MAY depend on `figment`.
+- Only `ansuz-data` MAY depend on `sea-orm`; `sea-orm-migration` is reachable only through
+  `ansuz-data`; `sqlx` is reachable only through SeaORM's own crates. An app adds its own data crate
+  to these wrapper lists, with a comment saying why.
+- `ansuz-core` has no dependencies at all, so it cannot perform I/O or render anything.
+
+## 2. Core (`ansuz-core`)
+
+### 2.1 The `App` contract
+
+An application implements `App`. The core owns state; shells (desktop, web, terminal) own I/O.
+
+| Associated item | Bound | Meaning |
+| --- | --- | --- |
+| `Model` | `Debug` | State owned exclusively by the core |
+| `Action` | `Debug + Clone + PartialEq + Eq` | Every user or system event; the feature map |
+| `ViewModel` | `Debug + Clone + PartialEq + Eq` | What renderers consume |
+| `CustomEffect` | `Debug + Clone + PartialEq + Eq` | Domain or sync effect payload; use `()` if none |
+
+| Method | Signature | Rule |
+| --- | --- | --- |
+| `update` | `fn(&mut Model, Action) -> Vec<Effect<Action, CustomEffect>>` | Pure: no I/O, no clock, no threads. Side effects are returned as data |
+| `view` | `fn(&Model, &RenderContext) -> ViewModel` | Pure projection |
+| `screen` | `fn(&ViewModel) -> Screen<Action>` | Maps the view model onto the fixed vocabulary |
+
+### 2.2 `Effect`
+
+| Variant | Handled by | Meaning |
+| --- | --- | --- |
+| `Dispatch(A)` | The dispatch loop | Feed a follow-up action back into `update` |
+| `ScheduleAfter { delay_ms, action }` | The shell | Dispatch `action` after a delay on the host timer |
+| `PersistLocal { key, payload }` | The shell | Store a serialised snapshot locally, for offline support |
+| `Custom(C)` | An opt-in shell extension | Domain effects and `ansuz-sync` effects |
+
+`std::thread::sleep` is banned; return `ScheduleAfter` instead.
+
+### 2.3 Time
+
+`std::time::Instant::now` panics on `wasm32`, so it is banned. The shell supplies time as
+`time::InstantMillis` (`from_millis`, `as_millis`, `saturating_duration_since`). The core never
+reads a clock.
+
+### 2.4 Action parity
+
+`ActionCatalog::all_variants()` lists every action. Each target implements
+`TargetActionBinding<A>`: `target_name()` and `binding_for(&A) -> &'static str` (a key, button id or
+command id). `verify_action_parity::<A, Target>()` returns `Err(ParityError { target, action })` for
+the first action whose binding is empty or whitespace-only.
+
+Two layers catch an unhandled action: `clippy::wildcard_enum_match_arm` is denied workspace-wide, so
+adding a variant breaks every `match` that lacks it at compile time; the parity function catches a
+target that binds an action to nothing at test time.
+
+### 2.4.1 Adding an action
+
+1. Add the variant to the app's `Action` enum.
+2. Add it to `ActionCatalog::all_variants`.
+3. Compile: every `match` without it fails. Bind it in every target.
+4. Run the parity test for each target.
+
+### 2.5 Render and event typestate
+
+`Signal<T>` can be read with `get_in_render(&RenderContext)` or `get_in_event(&EventContext)`, and
+written only with `set(&mut EventContext, value)`. A write needs a mutable event context, so a
+function that only holds a render context cannot write. See
+[Not enforced yet](#8-not-enforced-yet): both contexts have public constructors.
+
+### 2.6 `Screen` vocabulary
+
+A fixed enum of five shapes. A standard screen is a `Screen` value, so it needs no per-screen
+terminal code.
+
+| Variant | Fields |
+| --- | --- |
+| `Form` | `title`, `fields: Vec<FormField { label, value }>`, `on_submit: A` |
+| `List` | `title`, `items: Vec<ListItem { label, on_select: A }>`, `selected: usize` |
+| `Table` | `title`, `headers: Vec<String>`, `rows: Vec<Vec<String>>` |
+| `Confirm` | `title`, `prompt`, `on_confirm: A`, `on_cancel: A` |
+| `Log` | `title`, `entries: Vec<String>` |
+
+## 3. Targets
+
+### 3.1 `ansuz-ui` (desktop and web)
+
+- `CapabilityId::new("fs:read")` names a permission. `CapabilityManifest::deny_all()` starts empty;
+  `.grant(id)` adds one; `.authorize(command, required)` returns
+  `Err(CapabilityDeniedError { command, missing_capability })` unless granted. Nothing is allowed by
+  default.
+- `UiHarness<A: App>` drives an app in-process: `dispatch(action)` runs `update`, drains
+  `Effect::Dispatch` follow-ups depth first (last pushed, first run), and returns the remaining
+  `ScheduleAfter`, `PersistLocal` and `Custom` effects for the host. `view_model()` and
+  `current_screen()` expose snapshots. No browser or webview is needed, so an agent can verify a
+  change cheaply.
+- Not built: Tauri and Dioxus wiring. The crate currently has no dependency on either.
+
+### 3.2 `ansuz-tui` (terminal)
+
+- `render_screen(&Screen<A>, width) -> TerminalFrame { width, lines }` interprets any `Screen`
+  deterministically. `TerminalFrame::to_snapshot()` joins the lines with `\n` for snapshot tests.
+- Frame shapes: headers are `=== [Form] Title ===`, `=== [List] Title ===`, and so on; a list marks
+  the selected row with `>`; a form ends with `[Enter: Submit]`; a confirm ends with
+  `[y: Confirm] [n: Cancel]`; log lines are numbered `001:`.
+- Override: a screen outside the vocabulary implements `CustomTuiOverride<VM>`
+  (`ceiling_reason`, `render_custom`). `render_custom_override` returns
+  `Err(MissingCeilingReasonError)` unless the reason starts with `NAMED_CEILING_PREFIX`
+  (`ansuz: generic Screen vocabulary covers forms/lists/tables; custom layouts need a manual ansuz-tui view`).
+  The override stays visible in review instead of becoming the norm.
+- Not built: drawing a `TerminalFrame` with ratatui, and using `width` for wrapping.
+
+## 4. Backend (`ansuz-backend`)
+
+### 4.1 Sentinel
+
+Every endpoint names the capabilities it needs; the service refuses to boot if any is missing.
+
+```rust
+ServiceBuilder::new()
+    .provide::<DatabasePool>()
+    .register_endpoint(EndpointDescriptor {
+        method: "POST",
+        path: "/v1/orders",
+        access: Access::Requires("orders:write"),
+        required_capabilities: vec![ServiceCapability::of::<DatabasePool>()],
+    })
+    .build()?; // Err(SentinelBootError { method, path, missing_capability })
+```
+
+`build()` returns a `VerifiedService`. There is no other way to obtain one.
+
+### 4.2 Access
+
+`EndpointDescriptor.access` is required and has no default:
+
+| Value | Meaning |
+| --- | --- |
+| `Access::Public` | Reachable without a permission; chosen on purpose |
+| `Access::Requires("resource:action")` | The caller must hold that permission |
+
+An endpoint that declares neither does not compile.
+
+`VerifiedService::authorize(method, path, granted: &[&str])` matches on the route template as
+registered, not the concrete URL:
+
+| Situation | Result |
+| --- | --- |
+| No endpoint with that method and path | `Err(AccessError::UnknownEndpoint)` |
+| `Public` | `Ok(())` |
+| `Requires(p)` and `p` is in `granted` | `Ok(())` |
+| `Requires(p)` and `p` is not granted | `Err(AccessError::MissingPermission(p))` |
+
+Planned: Salvo integration, OpenAPI from the same signature, and `#[requires("...")]` /
+`#[public]` attributes that generate the descriptor.
+
+## 5. Data (`ansuz-data`)
+
+```rust
+let db = ansuz_data::connect_and_migrate::<Migrator>("sqlite://app.db?mode=rwc").await?;
+let rows = Note::find().all(db.conn()).await?;
+```
+
+- `connect_and_migrate::<M: MigratorTrait>(url)` connects, applies every pending migration of `M`,
+  and only then returns a `Db`. A failed migration returns `Err(DbErr)` and no `Db`.
+- `Db::conn()` returns the SeaORM connection to pass to entity queries.
+- The URL scheme selects the backend (`sqlite://`, `postgres://`). Cargo features select which
+  drivers are compiled: `sqlite` (default) and `postgres`.
+- `DbErr` and `MigratorTrait` are re-exported.
+- Migrations are mandatory: there is no constructor that skips them.
+
+## 6. Configuration (`ansuz-config`)
+
+`load::<T>(file, overrides) -> Result<T, ConfigError>` builds one typed struct from three layers,
+later layers winning:
+
+1. `Ansuz.toml` (or the path given); a missing file is skipped.
+2. Environment variables prefixed `ANSUZ_`; `__` separates nesting (`ANSUZ_DB__URL` sets `db.url`).
+3. `overrides`: any `Serialize` value, typically CLI flags. Give optional fields
+   `#[serde(skip_serializing_if = "Option::is_none")]` so an unset flag does not overwrite a lower
+   layer.
+
+A missing or mistyped value fails at startup with a message naming the key. figment spells an
+env-sourced key as the variable does (`PORT`). `ConfigError` is `figment::Error`.
+`std::env::set_var` is banned in `clippy.toml`.
+
+## 7. Sync (`ansuz-sync`)
+
+Opt-in. An app that never needs sync never depends on this crate.
+
+| Type | Behaviour |
+| --- | --- |
+| `HlcTimestamp { wall_millis, logical_counter, node_id }` | Ordered by those fields in that order, so ties break deterministically |
+| `LwwRegister<T>` | `merge(value, timestamp)` keeps the higher timestamp and returns whether it changed; order-independent and idempotent |
+| `OfflineQueue<Op>` | `enqueue` returns a sequence id starting at 1; `acknowledge_through(id)` drops everything up to `id`; `pending()` is FIFO |
+
+Planned: carry sync as `Effect::Custom`, persistence, and a transport.
+
+## 8. Not enforced yet
+
+These are stated here so nothing in the docs claims more than the tooling checks.
+
+- Slice indexing. `clippy::indexing_slicing` is not enabled.
+- Render and event contexts have public `new()` constructors, so the split is a convention a
+  determined caller can bypass. Sealing them is planned.
+- The raw database connection type is not banned by Clippy outside `ansuz-data`; only the
+  `cargo-deny` dependency rule applies.
+- `cargo-deny` advisories are not part of the verification command.
+- Tauri, Dioxus, ratatui drawing, Salvo and the `#[requires]` macro are not wired in.
+
+## 9. Guardrails
+
+### 9.1 Verification command
+
+```sh
+cargo fmt --check \
+  && cargo clippy --workspace --all-targets -- -D warnings \
+  && cargo test --workspace \
+  && cargo deny --exclude ansuz-backend check bans licenses sources \
+  && ! cargo tree -i ansuz-backend -p ansuz-ui -p ansuz-tui 2>/dev/null | grep -q ansuz-backend
+```
+
+### 9.2 Compiler and Clippy lints (`Cargo.toml`)
+
+| Level | Lint |
+| --- | --- |
+| rust, forbid | `unsafe_code` |
+| rust, deny | `missing_docs`, `unreachable_pub`, `unused_qualifications`, `missing_debug_implementations` |
+| clippy groups, deny | `all`, `correctness`, `suspicious`, `complexity`, `perf`, `style` |
+| clippy group, warn | `pedantic` (warnings are errors under `-D warnings`) |
+| clippy, deny | `wildcard_enum_match_arm`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `dbg_macro`, `allow_attributes_without_reason`, `undocumented_unsafe_blocks` |
+
+Every `#[allow(...)]` MUST carry `reason = "..."`.
+
+### 9.3 Banned APIs (`clippy.toml`)
+
+Each ban's message names the replacement.
+
+| Banned | Replacement |
+| --- | --- |
+| `std::time::Instant::now` | `ansuz_core::time::InstantMillis`, supplied by the shell |
+| `std::env::set_var` | `ansuz_config::load`, then pass the typed struct |
+| `std::thread::sleep` | return `Effect::ScheduleAfter` from `update` |
+| `std::sync::Mutex` | state in the `Model`, mutated through actions |
+| `std::dbg` | structured tracing, or inspect the `ViewModel` in a test |
+
+### 9.4 Dependency rules (`deny.toml`)
+
+Licences allowed: MIT, Apache-2.0, Unicode-3.0, ISC, Zlib, BSD-3-Clause, CDLA-Permissive-2.0.
+Unknown registries and git sources are denied; wildcard version requirements are denied.
+
+### 9.5 Rule to mechanism
+
+| Rule | Mechanism | Where |
+| --- | --- | --- |
+| No unsafe code | `unsafe_code = "forbid"` | `Cargo.toml` |
+| No panicking shortcuts | `unwrap_used`, `expect_used`, `panic`, `todo` | `Cargo.toml` |
+| Every action is handled by every target | `wildcard_enum_match_arm` plus `verify_action_parity` | `Cargo.toml`, `ansuz-core` |
+| No signal write while rendering | `Signal::set` needs `&mut EventContext` | `ansuz-core` |
+| UI crates cannot reach the backend | `cargo deny` ban plus `cargo tree` check | `deny.toml`, verification command |
+| UI crates cannot reach the database driver | `cargo deny` wrapper list | `deny.toml` |
+| Configuration has one door | `figment` wrapper list, `set_var` ban | `deny.toml`, `clippy.toml` |
+| Migrations always run | `Db` obtainable only from `connect_and_migrate` | `ansuz-data` |
+| Every endpoint declares access | Required `access` field | `ansuz-backend` |
+| Unknown routes are denied | `authorize` returns `UnknownEndpoint` | `ansuz-backend` |
+| Missing capability aborts boot | Sentinel check in `build()` | `ansuz-backend` |
+| UI commands are deny by default | `CapabilityManifest::deny_all` | `ansuz-ui` |
+| Custom terminal screens are visible | Named-ceiling reason checked at render | `ansuz-tui` |
+| Documented public API | `missing_docs`, `unreachable_pub` | `Cargo.toml` |
+
+## 10. Extending the framework
+
+| To add | Do this | Checked by |
+| --- | --- | --- |
+| An action | Steps in 2.4.1 | Compiler, parity test |
+| A standard screen | Build a `Screen` value in `App::screen` | `render_screen` snapshot test |
+| A custom terminal screen | Implement `CustomTuiOverride` with the named-ceiling reason | `render_custom_override` |
+| A backend endpoint | Add an `EndpointDescriptor` with `access` and its capabilities | Required field, Sentinel |
+| A database table | Add a migration to the app's `Migrator` | `connect_and_migrate` |
+| A config value | Add a field to the app's typed config struct | `load` fails naming the key |
+| A crate that uses SeaORM | Add it to the `sea-orm` wrapper list in `deny.toml` with a reason | `cargo deny` |
+| A new banned API | Add it to `clippy.toml` with the replacement in the message | Clippy |

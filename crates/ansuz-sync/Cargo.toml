@@ -1,0 +1,14 @@
+[package]
+name = "ansuz-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in offline mutation queue and deterministic LWW conflict resolution for Ansuz."
+
+[dependencies]
+ansuz-core.workspace = true
+
+[lints]
+workspace = true

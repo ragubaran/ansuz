@@ -1,0 +1,38 @@
+[advisories]
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    # Permissive, pulled in by the data layer: ring/rustls-webpki (ISC), foldhash (Zlib),
+    # a BSD-3-Clause crate, and webpki-roots' CA data (CDLA-Permissive-2.0).
+    "ISC",
+    "Zlib",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+# Enforce crate-boundary architecture: run `cargo deny --exclude ansuz-backend check bans`
+# so any client crate (ansuz-ui, ansuz-tui, ansuz-core, ansuz-sync) pulling in ansuz-backend fails the build.
+deny = [
+    { crate = "ansuz-backend", wrappers = [] },
+    # One door for configuration: only ansuz-config may depend on figment.
+    { crate = "figment", wrappers = ["ansuz-config"] },
+    # One door for the database: only ansuz-data may depend on SeaORM, so ansuz-ui and ansuz-tui
+    # cannot reach a driver. An app adds its own data crate to this list; a raw-sqlx escape hatch
+    # is a crate added to the sqlx list, with a comment naming why the ORM cannot serve it.
+    { crate = "sea-orm", wrappers = ["ansuz-data", "sea-orm-migration"] },
+    { crate = "sea-orm-migration", wrappers = ["ansuz-data"] },
+    { crate = "sqlx", wrappers = ["sea-orm", "sea-query-sqlx", "sea-schema"] },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

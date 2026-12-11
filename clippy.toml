@@ -1,0 +1,15 @@
+# Every banned method or type carries the root-cause fix so agents immediately know what to write instead.
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "std::time::Instant::now panics on wasm32/web targets; use ansuz_core::time::InstantMillis, a timestamp the host shell supplies." },
+    { path = "std::env::set_var", reason = "Mutating process environment variables is unsafe across threads; load configuration with ansuz_config::load (Ansuz.toml, then ANSUZ_* env vars, then flags) and pass the typed struct explicitly." },
+    { path = "std::thread::sleep", reason = "Blocking the thread stalls async executors and UI event loops; return a timer Effect from ansuz_core::App::update instead." },
+]
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Prefer state owned by ansuz_core::App::Model and mutated strictly through Action transitions; if shared state is unavoidable, document why with #[allow(clippy::disallowed_types, reason = \"...\")]." },
+]
+
+disallowed-macros = [
+    { path = "std::dbg", reason = "Do not leave dbg! in committed code; emit structured tracing events or inspect ViewModel in a test." },
+]

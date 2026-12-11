@@ -1,0 +1,162 @@
+//! Desktop and Web UI layer for Ansuz (`ansuz-ui`).
+//!
+//! Bridges [`ansuz_core::App`] view models and [`ansuz_core::Screen`] projections to Dioxus/Tauri
+//! targets, and provides a deny-by-default capability guard for commands crossing from the UI into Rust.
+
+use ansuz_core::{App, Effect, EventContext, RenderContext, Screen};
+
+/// A permission capability identifier required by an IPC command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CapabilityId(&'static str);
+
+impl CapabilityId {
+    /// Defines a named capability identifier.
+    #[must_use]
+    pub const fn new(name: &'static str) -> Self {
+        Self(name)
+    }
+
+    /// Returns the capability identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
+/// Deny-by-default capability manifest checking every UI-to-host command invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityManifest {
+    granted: Vec<CapabilityId>,
+}
+
+/// Error returned when a command lacks a required capability grant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapabilityDeniedError {
+    /// Name of the blocked command.
+    pub command: &'static str,
+    /// Capability that was missing from the manifest (`None` if the command requested zero capabilities).
+    pub missing_capability: CapabilityId,
+}
+
+impl CapabilityManifest {
+    /// Creates an empty, deny-by-default manifest.
+    #[must_use]
+    pub const fn deny_all() -> Self {
+        Self {
+            granted: Vec::new(),
+        }
+    }
+
+    /// Grants a specific [`CapabilityId`] in this manifest.
+    #[must_use]
+    pub fn grant(mut self, capability: CapabilityId) -> Self {
+        if !self.granted.contains(&capability) {
+            self.granted.push(capability);
+        }
+        self
+    }
+
+    /// Checks whether `required` is explicitly granted for `command`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CapabilityDeniedError`] if `required` is not in the granted list.
+    pub fn authorize(
+        &self,
+        command: &'static str,
+        required: CapabilityId,
+    ) -> Result<(), CapabilityDeniedError> {
+        if self.granted.contains(&required) {
+            Ok(())
+        } else {
+            Err(CapabilityDeniedError {
+                command,
+                missing_capability: required,
+            })
+        }
+    }
+}
+
+/// In-process UI test harness for agents to drive an [`App`], dispatch actions, and capture
+/// semantic snapshots without launching a full browser or OS webview process.
+#[derive(Debug)]
+pub struct UiHarness<A: App> {
+    model: A::Model,
+    manifest: CapabilityManifest,
+}
+
+impl<A: App> UiHarness<A> {
+    /// Creates a new in-process UI harness with an initial model and capability manifest.
+    #[must_use]
+    pub const fn new(model: A::Model, manifest: CapabilityManifest) -> Self {
+        Self { model, manifest }
+    }
+
+    /// Dispatches an action through [`App::update`], processing any immediate [`Effect::Dispatch`]
+    /// follow-ups and returning remaining host effects.
+    pub fn dispatch(&mut self, action: A::Action) -> Vec<Effect<A::Action, A::CustomEffect>> {
+        let _event_ctx = EventContext::new();
+        let mut queue = vec![action];
+        let mut external_effects = Vec::new();
+
+        while let Some(next_action) = queue.pop() {
+            for effect in A::update(&mut self.model, next_action) {
+                match effect {
+                    Effect::Dispatch(follow_up) => queue.push(follow_up),
+                    Effect::ScheduleAfter { delay_ms, action } => {
+                        external_effects.push(Effect::ScheduleAfter { delay_ms, action });
+                    }
+                    Effect::PersistLocal { key, payload } => {
+                        external_effects.push(Effect::PersistLocal { key, payload });
+                    }
+                    Effect::Custom(custom) => {
+                        external_effects.push(Effect::Custom(custom));
+                    }
+                }
+            }
+        }
+
+        external_effects
+    }
+
+    /// Projects the current [`App::ViewModel`] using a scoped [`RenderContext`].
+    #[must_use]
+    pub fn view_model(&self) -> A::ViewModel {
+        let render_ctx = RenderContext::new();
+        A::view(&self.model, &render_ctx)
+    }
+
+    /// Projects the current [`Screen`] vocabulary representation for structural snapshot inspection.
+    #[must_use]
+    pub fn current_screen(&self) -> Screen<A::Action> {
+        let vm = self.view_model();
+        A::screen(&vm)
+    }
+
+    /// Returns a reference to the capability manifest.
+    #[must_use]
+    pub const fn manifest(&self) -> &CapabilityManifest {
+        &self.manifest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capability_manifest_denies_by_default_and_allows_granted() {
+        let fs_read = CapabilityId::new("fs:read");
+        let net_fetch = CapabilityId::new("net:fetch");
+        let manifest = CapabilityManifest::deny_all().grant(fs_read);
+
+        assert_eq!(manifest.authorize("load_profile", fs_read), Ok(()));
+        assert_eq!(
+            manifest.authorize("sync_remote", net_fetch),
+            Err(CapabilityDeniedError {
+                command: "sync_remote",
+                missing_capability: net_fetch,
+            })
+        );
+    }
+}

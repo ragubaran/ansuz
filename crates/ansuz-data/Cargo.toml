@@ -1,0 +1,23 @@
+[package]
+name = "ansuz-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional data layer for Ansuz apps: SeaORM over SQLite (offline desktop) and Postgres (server), migrations mandatory."
+
+[features]
+default = ["sqlite"]
+sqlite = ["sea-orm/sqlx-sqlite", "sea-orm-migration/sqlx-sqlite"]
+postgres = ["sea-orm/sqlx-postgres", "sea-orm-migration/sqlx-postgres"]
+
+[dependencies]
+sea-orm = { workspace = true, features = ["runtime-tokio-rustls"] }
+sea-orm-migration = { workspace = true, features = ["runtime-tokio-rustls"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
+[lints]
+workspace = true

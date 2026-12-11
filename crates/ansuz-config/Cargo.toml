@@ -1,0 +1,19 @@
+[package]
+name = "ansuz-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Layered typed configuration for Ansuz apps: Ansuz.toml, then ANSUZ_* environment variables, then overrides."
+
+[dependencies]
+figment = { workspace = true, features = ["toml", "env"] }
+serde.workspace = true
+
+[dev-dependencies]
+figment = { workspace = true, features = ["test"] }
+serde = { workspace = true, features = ["derive"] }
+
+[lints]
+workspace = true

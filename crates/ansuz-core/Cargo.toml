@@ -1,0 +1,11 @@
+[package]
+name = "ansuz-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Headless core architecture, Screen vocabulary, and typestate guardrails for Ansuz applications."
+
+[lints]
+workspace = true
