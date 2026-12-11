@@ -40,7 +40,6 @@ flowchart LR
   ui --> core
   tui --> core
   sync --> core
-  backend --> core
   config --> figment
   data --> seaorm
   ui -. "banned" .-> backend
@@ -264,7 +263,7 @@ flowchart TB
   r3["3. Clippy groups and lints<br/>unwrap_used, wildcard_enum_match_arm"]
   r4["4. clippy.toml bans<br/>each message names the replacement"]
   r5["5. cargo-deny rules<br/>crate boundaries, wrapper lists, licences"]
-  r6["6. Tests<br/>parity, snapshots, in-process harness"]
+  r6["6. Tests<br/>parity, snapshots, harness, 90% line coverage gate"]
   r7["7. Verification tools<br/>Miri, mutants, semver-checks"]:::planned
   r8["8. AGENTS.md<br/>only what no tool can express"]
   r1 --> r2 --> r3 --> r4 --> r5 --> r6 --> r7 --> r8
@@ -278,7 +277,8 @@ flowchart TB
 flowchart LR
   fmt["cargo fmt --check"] --> clippy["cargo clippy<br/>workspace, all targets, -D warnings"]
   clippy --> test["cargo test --workspace"]
-  test --> deny["cargo deny<br/>bans, licences, sources"]
+  test --> cov["cargo llvm-cov<br/>fail under 90% of lines"]
+  cov --> deny["cargo deny<br/>bans, licences, sources"]
   deny --> tree["cargo tree -i ansuz-backend<br/>for ui and tui must be empty"]
   tree --> done["ready to commit"]
 ```

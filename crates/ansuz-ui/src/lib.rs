@@ -144,6 +144,90 @@ impl<A: App> UiHarness<A> {
 mod tests {
     use super::*;
 
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Act {
+        Add,
+        AddTwice,
+        Remind,
+        Save,
+        Sync,
+    }
+
+    struct Counter;
+
+    impl App for Counter {
+        type Model = u32;
+        type Action = Act;
+        type ViewModel = u32;
+        type CustomEffect = &'static str;
+
+        fn update(model: &mut u32, action: Act) -> Vec<Effect<Act, &'static str>> {
+            match action {
+                Act::Add => {
+                    *model += 1;
+                    vec![]
+                }
+                Act::AddTwice => vec![Effect::Dispatch(Act::Add), Effect::Dispatch(Act::Add)],
+                Act::Remind => vec![Effect::ScheduleAfter {
+                    delay_ms: 500,
+                    action: Act::Add,
+                }],
+                Act::Save => vec![Effect::PersistLocal {
+                    key: String::from("count"),
+                    payload: model.to_string(),
+                }],
+                Act::Sync => vec![Effect::Custom("sync")],
+            }
+        }
+
+        fn view(model: &u32, _ctx: &RenderContext<'_>) -> u32 {
+            *model
+        }
+
+        fn screen(view_model: &u32) -> Screen<Act> {
+            Screen::Log {
+                title: String::from("Count"),
+                entries: vec![view_model.to_string()],
+            }
+        }
+    }
+
+    #[test]
+    fn harness_runs_follow_ups_and_returns_host_effects() {
+        let mut harness = UiHarness::<Counter>::new(0, CapabilityManifest::deny_all());
+
+        assert_eq!(harness.dispatch(Act::AddTwice), []);
+        assert_eq!(harness.view_model(), 2);
+        assert_eq!(
+            harness.dispatch(Act::Remind),
+            vec![Effect::ScheduleAfter {
+                delay_ms: 500,
+                action: Act::Add
+            }]
+        );
+        assert_eq!(
+            harness.dispatch(Act::Save),
+            vec![Effect::PersistLocal {
+                key: String::from("count"),
+                payload: String::from("2")
+            }]
+        );
+        assert_eq!(harness.dispatch(Act::Sync), vec![Effect::Custom("sync")]);
+        assert_eq!(
+            harness.current_screen(),
+            Screen::Log {
+                title: String::from("Count"),
+                entries: vec![String::from("2")]
+            }
+        );
+        assert_eq!(harness.manifest(), &CapabilityManifest::deny_all());
+    }
+
+    #[test]
+    fn capability_id_exposes_its_name() {
+        assert_eq!(CapabilityId::new("fs:read").as_str(), "fs:read");
+    }
+
     #[test]
     fn capability_manifest_denies_by_default_and_allows_granted() {
         let fs_read = CapabilityId::new("fs:read");

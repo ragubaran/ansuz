@@ -173,4 +173,74 @@ mod tests {
             "=== [Form] Sign In ===\n  Handle: [ragu]\n  [Enter: Submit]"
         );
     }
+
+    #[test]
+    fn renders_table_confirm_and_log_screens() {
+        let table = Screen::<u8>::Table {
+            title: String::from("Orders"),
+            headers: vec![String::from("Id"), String::from("Total")],
+            rows: vec![vec![String::from("1"), String::from("9")]],
+        };
+        let frame = render_screen(&table, 80);
+        assert_eq!(frame.width, 80);
+        assert_eq!(
+            frame.to_snapshot(),
+            "=== [Table] Orders ===\n  Id | Total\n  1 | 9"
+        );
+
+        let confirm = Screen::Confirm {
+            title: String::from("Delete"),
+            prompt: String::from("Remove item?"),
+            on_confirm: 1_u8,
+            on_cancel: 2_u8,
+        };
+        assert_eq!(
+            render_screen(&confirm, 80).to_snapshot(),
+            "=== [Confirm] Delete ===\n  Remove item?\n  [y: Confirm] [n: Cancel]"
+        );
+
+        let log = Screen::<u8>::Log {
+            title: String::from("Activity"),
+            entries: vec![String::from("started"), String::from("synced")],
+        };
+        assert_eq!(
+            render_screen(&log, 80).to_snapshot(),
+            "=== [Log] Activity ===\n  001: started\n  002: synced"
+        );
+    }
+
+    struct Override(&'static str);
+
+    impl CustomTuiOverride<u8> for Override {
+        fn ceiling_reason(&self) -> &'static str {
+            self.0
+        }
+
+        fn render_custom(&self, view_model: &u8, width: u16) -> TerminalFrame {
+            TerminalFrame {
+                width,
+                lines: vec![format!("custom {view_model}")],
+            }
+        }
+    }
+
+    #[test]
+    fn custom_override_renders_only_with_the_named_ceiling_reason() {
+        let allowed = render_custom_override(&Override(NAMED_CEILING_PREFIX), &7, 40);
+        assert_eq!(
+            allowed,
+            Ok(TerminalFrame {
+                width: 40,
+                lines: vec![String::from("custom 7")],
+            })
+        );
+
+        let refused = render_custom_override(&Override("because"), &7, 40);
+        assert_eq!(
+            refused,
+            Err(MissingCeilingReasonError {
+                provided_reason: "because",
+            })
+        );
+    }
 }

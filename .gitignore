@@ -1,2 +1,9 @@
 /target
 Cargo.lock
+# Agents
+/graft/
+/weave/
+.agents/
+.claude/
+# Remote cloud build & Mutagen config (VM address and key path stay private)
+.cloud/

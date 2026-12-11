@@ -7,8 +7,5 @@ license.workspace = true
 repository.workspace = true
 description = "Headless backend capability Sentinel and route verification for Ansuz services."
 
-[dependencies]
-ansuz-core.workspace = true
-
 [lints]
 workspace = true

@@ -21,7 +21,7 @@ The words MUST, MUST NOT and SHOULD are used as in RFC 2119.
 | `ansuz-ui` | Desktop and web adapter: capability guard, test harness | `ansuz-core` | none yet |
 | `ansuz-tui` | Terminal renderer for the `Screen` vocabulary | `ansuz-core` | none yet |
 | `ansuz-sync` | Opt-in offline queue and conflict resolution | `ansuz-core` | none |
-| `ansuz-backend` | Standalone service primitives: Sentinel, access rules | `ansuz-core` | none yet |
+| `ansuz-backend` | Standalone service primitives: Sentinel, access rules | none | none yet |
 | `ansuz-config` | Layered typed configuration | none | `figment`, `serde` |
 | `ansuz-data` | Optional data layer, migrations mandatory | none | `sea-orm`, `sea-orm-migration` |
 
@@ -236,6 +236,11 @@ These are stated here so nothing in the docs claims more than the tooling checks
 - The raw database connection type is not banned by Clippy outside `ansuz-data`; only the
   `cargo-deny` dependency rule applies.
 - `cargo-deny` advisories are not part of the verification command.
+- The coverage gate measures the workspace total, not each crate or file, and the lines of the
+  tests themselves count toward it (stable Rust cannot exclude `#[cfg(test)]` bodies). Add
+  `--fail-under-file-lines 90` for a per-file floor.
+- Ansuz cannot force an app to run the gate. An app is bound once it calls the shared workflow and
+  marks the check required in branch protection.
 - Tauri, Dioxus, ratatui drawing, Salvo and the `#[requires]` macro are not wired in.
 
 ## 9. Guardrails
@@ -246,6 +251,7 @@ These are stated here so nothing in the docs claims more than the tooling checks
 cargo fmt --check \
   && cargo clippy --workspace --all-targets -- -D warnings \
   && cargo test --workspace \
+  && cargo llvm-cov --workspace --fail-under-lines 90 \
   && cargo deny --exclude ansuz-backend check bans licenses sources \
   && ! cargo tree -i ansuz-backend -p ansuz-ui -p ansuz-tui 2>/dev/null | grep -q ansuz-backend
 ```
@@ -297,8 +303,32 @@ Unknown registries and git sources are denied; wildcard version requirements are
 | UI commands are deny by default | `CapabilityManifest::deny_all` | `ansuz-ui` |
 | Custom terminal screens are visible | Named-ceiling reason checked at render | `ansuz-tui` |
 | Documented public API | `missing_docs`, `unreachable_pub` | `Cargo.toml` |
+| Unit tests cover at least 90% of lines | `cargo llvm-cov --fail-under-lines 90` (alias `cargo cov`), shared CI workflow | `.cargo/config.toml`, `.github/workflows/ansuz-check.yml` |
 
-## 10. Extending the framework
+## 10. Coverage gate
+
+Unit tests MUST cover at least 90% of lines, in the framework and in every app built on it.
+
+- Measure: `cargo llvm-cov --workspace --fail-under-lines 90`, aliased as `cargo cov` in
+  `.cargo/config.toml`. The command exits non-zero below the threshold, which fails the build.
+- Framework result on 2026-12-11: 99.5% of lines (634 lines, 3 missed); every crate is at 99% or
+  above.
+- Apps adopt the same gate by calling the shared workflow:
+
+  ```yaml
+  jobs:
+    check:
+      uses: ragubaran/ansuz/.github/workflows/ansuz-check.yml@main
+  ```
+
+  The threshold is fixed inside that workflow and is not an input, so a calling app cannot lower it.
+  The workflow also runs fmt, clippy, the tests and `cargo deny` (the app's own `deny.toml`, if any).
+  Mark the check required in branch protection.
+- No exclusions are configured. New code ships with its unit tests in the same change.
+
+The limits of this gate are listed in [Not enforced yet](#8-not-enforced-yet).
+
+## 11. Extending the framework
 
 | To add | Do this | Checked by |
 | --- | --- | --- |
@@ -310,3 +340,4 @@ Unknown registries and git sources are denied; wildcard version requirements are
 | A config value | Add a field to the app's typed config struct | `load` fails naming the key |
 | A crate that uses SeaORM | Add it to the `sea-orm` wrapper list in `deny.toml` with a reason | `cargo deny` |
 | A new banned API | Add it to `clippy.toml` with the replacement in the message | Clippy |
+| Any new code | Add unit tests in the same change | `cargo cov` fails under 90% |

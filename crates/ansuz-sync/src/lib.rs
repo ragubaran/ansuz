@@ -148,6 +148,14 @@ mod tests {
     }
 
     #[test]
+    fn register_exposes_timestamp_and_empty_queue_is_default() {
+        let ts = HlcTimestamp::new(InstantMillis::from_millis(5), 0, String::from("n"));
+        let reg = LwwRegister::new(1_u8, ts.clone());
+        assert_eq!(reg.timestamp(), &ts);
+        assert_eq!(OfflineQueue::<u8>::default().pending(), []);
+    }
+
+    #[test]
     fn offline_queue_preserves_order_and_prunes_acknowledged() {
         let mut queue = OfflineQueue::new();
         let ts1 = HlcTimestamp::new(InstantMillis::from_millis(100), 0, String::from("n1"));

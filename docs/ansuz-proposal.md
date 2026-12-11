@@ -110,7 +110,7 @@ warp is rejected: declining maintenance, dead code left in the tree, no pinned m
 - `ansuz-core` — the headless core: `Action`, `Model`, `update`, `ViewModel`. No UI code, no renderer dependency.
 - `ansuz-ui` — Dioxus components for desktop and web, depending on `ansuz-core` only.
 - `ansuz-tui` — the ratatui terminal view, depending on `ansuz-core` only.
-- `ansuz-backend` — only created if a standalone headless service is needed (see Approaches). Depends on `ansuz-core`; nothing else depends on it.
+- `ansuz-backend` — only created if a standalone headless service is needed (see Approaches). Depends on no other Ansuz crate yet; nothing else depends on it.
 - `ansuz-sync` — optional, opt-in: offline queueing and conflict resolution, plugged into `ansuz-core` as one more handled `Effect`, not baked into the core itself. An app that never needs sync never depends on this crate.
 - `ansuz-config` — typed, layered configuration (`Ansuz.toml`, then `ANSUZ_*` environment variables, then flags) behind `ansuz_config::load`. The only crate allowed to depend on `figment`; `ansuz-core` stays free of I/O.
 - `ansuz-data` — optional data layer: `SeaORM` over SQLite (offline desktop) and Postgres (server), reachable only through `connect_and_migrate`. The only crate allowed to depend on `sea-orm` unless an app names its own data crate in `deny.toml`.
@@ -151,6 +151,8 @@ Researched against the Rust API Guidelines, the Clippy Book, Microsoft's Pragmat
 - A blocking call made from inside async code — Clippy's bans are crate-wide, not context-aware; needs a custom lint.
 - Generic naming smells (`*Manager`, `*Service`, `*Factory`) — needs a custom lint or a CI script.
 
+**Coverage gate (decided 2026-12-11).** Unit tests must cover at least 90% of lines, in the framework and in every app built on it. The mechanism is `cargo llvm-cov --workspace --fail-under-lines 90` (alias `cargo cov`), run by a shared CI workflow that apps call with three lines of YAML; the threshold is fixed inside the workflow, so an app cannot lower it. A library cannot force an app to run a check, so an app is bound once it calls the workflow and marks it required in branch protection. Known limits: the gate measures the workspace total rather than each file, and the lines of the tests themselves count toward it.
+
 **Starter files** (`Cargo.toml` workspace lints, `clippy.toml`, `rustfmt.toml`, `deny.toml`) are drafted and ready to paste once the repo is created — ask and I'll add them as an appendix or a separate file.
 
 **Authorization, out of the box.** This is inherited automatically from choosing Tauri as the shell, not built separately: every command has zero access by default, and only runs if a capability file explicitly grants it. An unknown or ungranted permission fails the build, not a runtime check — the same "error names the fix" principle as the lint baseline above. The app author still declares which commands get which permissions on purpose; that's the one piece of friction this is supposed to keep.
@@ -185,7 +187,7 @@ A real app comes before general-purpose polish, per the talk's own closing point
 
 ## Implementation status
 
-As of 2026-12-11 the workspace builds and passes `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `cargo deny check bans licenses sources`. Everything is std-only except `ansuz-config` (figment) and `ansuz-data` (SeaORM).
+As of 2026-12-11 the workspace builds and passes `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` and `cargo deny check bans licenses sources`. Everything is std-only except `ansuz-config` (figment) and `ansuz-data` (SeaORM). Line coverage is 99.5% against the mandatory 90% gate, with every crate at 99% or above.
 
 | Crate | State | What exists | Not built yet |
 | --- | --- | --- | --- |
@@ -215,6 +217,7 @@ The first question decides how much of Ansuz is enforced rules versus a general-
 - **Offline and sync:** decided — offline support is required from the start; sync ships as the separate, optional `ansuz-sync` module apps opt into, not hardwired into `ansuz-core`.
 - **SPA front end and API annotations:** decided — the web target is an SPA (Dioxus WASM), SSR is opt-in, no JS-framework front ends, and one custom annotation (`#[requires]` / `#[public]`); everything else reuses Salvo, Dioxus and `validator` attributes.
 - **Data layer:** decided — `ansuz-data` with SeaORM as the default across SQLite (offline desktop) and Postgres (server), raw sqlx as a labeled escape hatch. Built 2026-12-11. sqlx alone only if an app targets a single database and wants compile-time-checked SQL.
+- **Test coverage:** decided — at least 90% line coverage is mandatory for the framework and for every app, enforced by `cargo cov` and the shared CI workflow.
 - **License and naming:** decided and applied. The framework is renamed **Ansuz** throughout this proposal — `rune` was already taken on crates.io by an unrelated, actively maintained embeddable scripting language for Rust (rune-rs/rune, companion crates rune-cli, rune-wasm, rune-languageserver).
 
 * [x] **Audience:** decided — the ForknFind team first. The repository is public from 2026-12-11 under the MIT licence, but no effort goes into public-API polish until a real app proves it out.
@@ -226,3 +229,4 @@ The first question decides how much of Ansuz is enforced rules versus a general-
 * [x] **SPA front end and API annotations:** decided — SPA first, SSR opt-in, one custom authorization annotation.
 * [x] **Data layer:** decided — SeaORM default across SQLite (offline desktop) and Postgres (server), built as `ansuz-data`.
 * [x] License and naming: decided — public crate name is **Ansuz**, licensed **MIT**.
+* [x] **Test coverage:** decided — at least 90% of lines, mandatory for the framework and every app.

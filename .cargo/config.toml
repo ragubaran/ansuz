@@ -1,0 +1,3 @@
+# Mandatory gate: unit tests must cover at least 90% of lines. Run it with `cargo cov`.
+[alias]
+cov = "llvm-cov --workspace --fail-under-lines 90"

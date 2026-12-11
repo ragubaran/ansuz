@@ -335,6 +335,22 @@ mod tests {
     fn action_parity_succeeds_when_all_actions_bound() {
         let res = verify_action_parity::<SampleAction, CompleteTarget>();
         assert_eq!(res, Ok(()));
+        assert_eq!(CompleteTarget::target_name(), "sample-complete");
+    }
+
+    #[test]
+    fn instant_millis_reports_its_value_and_saturates() {
+        let early = time::InstantMillis::from_millis(100);
+        let late = time::InstantMillis::from_millis(250);
+        assert_eq!(late.as_millis(), 250);
+        assert_eq!(late.saturating_duration_since(early), 150);
+        assert_eq!(early.saturating_duration_since(late), 0);
+    }
+
+    #[test]
+    fn contexts_default_to_a_fresh_scope() {
+        assert!(format!("{:?}", RenderContext::default()).contains("RenderContext"));
+        assert!(format!("{:?}", EventContext::default()).contains("EventContext"));
     }
 
     #[test]

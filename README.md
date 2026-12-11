@@ -30,11 +30,26 @@ drawing and Salvo are not wired in yet. See the status table in the proposal.
 cargo fmt --check \
   && cargo clippy --workspace --all-targets -- -D warnings \
   && cargo test --workspace \
+  && cargo llvm-cov --workspace --fail-under-lines 90 \
   && cargo deny --exclude ansuz-backend check bans licenses sources \
   && ! cargo tree -i ansuz-backend -p ansuz-ui -p ansuz-tui 2>/dev/null | grep -q ansuz-backend
 ```
 
-Requires Rust 1.98 and [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny).
+Requires Rust 1.98, [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) and
+[`cargo-llvm-cov`](https://github.com/taiki-e/cargo-llvm-cov). `cargo cov` runs just the coverage gate.
+
+## Coverage is mandatory
+
+Unit tests must cover at least 90% of lines, in the framework and in every app built on it. Apps get
+the same gate by calling the shared CI workflow, whose threshold they cannot lower:
+
+```yaml
+jobs:
+  check:
+    uses: ragubaran/ansuz/.github/workflows/ansuz-check.yml@main
+```
+
+Mark the check required in branch protection so a failing gate blocks the merge.
 
 ## Licence
 

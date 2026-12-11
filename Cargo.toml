@@ -19,7 +19,6 @@ repository = "https://github.com/ragubaran/ansuz"
 
 [workspace.dependencies]
 ansuz-core = { version = "0.1.0", path = "crates/ansuz-core" }
-ansuz-sync = { version = "0.1.0", path = "crates/ansuz-sync" }
 figment = "0.10"
 serde = "1"
 sea-orm = "2.0"

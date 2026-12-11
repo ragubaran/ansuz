@@ -238,6 +238,18 @@ mod tests {
     }
 
     #[test]
+    fn verified_service_lists_registered_endpoints() -> Result<(), SentinelBootError> {
+        let service = secured_service()?;
+        let routes: Vec<_> = service
+            .endpoints()
+            .iter()
+            .map(|e| (e.method, e.path))
+            .collect();
+        assert_eq!(routes, [("GET", "/v1/health"), ("POST", "/v1/orders")]);
+        Ok(())
+    }
+
+    #[test]
     fn authorize_allows_public_and_granted_and_denies_the_rest() -> Result<(), SentinelBootError> {
         let service = secured_service()?;
 

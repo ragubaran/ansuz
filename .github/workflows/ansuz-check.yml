@@ -1,0 +1,45 @@
+name: ansuz-check
+
+# Runs on this repo's pushes and pull requests, and is reusable by apps built on Ansuz:
+#
+#   jobs:
+#     check:
+#       uses: ragubaran/ansuz/.github/workflows/ansuz-check.yml@main
+#
+# The 90% coverage threshold is fixed here, not an input, so a calling app cannot lower it.
+# Make the check required in branch protection so a failing gate blocks the merge.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov,cargo-deny
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      # Framework-only: the crate-boundary rules name ansuz-backend as a workspace member.
+      - if: github.repository == 'ragubaran/ansuz'
+        run: |
+          cargo deny --exclude ansuz-backend check bans licenses sources
+          ! cargo tree -i ansuz-backend -p ansuz-ui -p ansuz-tui 2>/dev/null | grep -q ansuz-backend
+      # Apps: use the app's own deny.toml when it has one.
+      - if: github.repository != 'ragubaran/ansuz' && hashFiles('deny.toml') != ''
+        run: cargo deny check bans licenses sources
+      - run: cargo llvm-cov --workspace --fail-under-lines 90
