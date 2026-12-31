@@ -4,6 +4,11 @@
 //! the fixed terminal/UI `Screen` vocabulary, render/event typestate contexts (`RenderContext`,
 //! `EventContext`), and cross-target action parity assertions.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "ansuz-core defines the contexts; clippy.toml bans creating them outside shells"
+)]
+
 use std::fmt;
 use std::marker::PhantomData;
 

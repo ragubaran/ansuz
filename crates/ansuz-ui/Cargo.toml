@@ -9,6 +9,10 @@ description = "Desktop and Web UI adapter layer and compile-time Tauri command c
 
 [dependencies]
 ansuz-core.workspace = true
+dioxus.workspace = true
+
+[dev-dependencies]
+dioxus-ssr.workspace = true
 
 [lints]
 workspace = true

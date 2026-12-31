@@ -4,16 +4,17 @@ A Rust framework for one application that runs on desktop, web and terminal. One
 holds all state and logic; each target renders the same view model. Rules live in the compiler,
 Clippy and `cargo-deny`, not in prose, so an AI agent that breaks one gets an error that names the fix.
 
-**Status: early (0.1.0).** The core, capability guard, terminal renderer, backend access rules,
-configuration, data layer and sync primitives exist and pass their checks. Tauri, Dioxus, ratatui
-drawing and Salvo are not wired in yet. See the status table in the proposal.
+**Status: early (0.1.0).** Every crate is built and passes its checks, including 90%+ line
+coverage. The Tauri shell is documented as a pattern but not built here, and Dioxus rendering is
+tested through SSR only. See the status table in the proposal.
 
 | Crate | Role |
 | --- | --- |
 | `ansuz-core` | Headless core: `App`, `Effect`, `Screen`, action parity |
-| `ansuz-ui` | Desktop and web adapter: deny-by-default capabilities, test harness |
-| `ansuz-tui` | Terminal renderer for the fixed `Screen` vocabulary |
-| `ansuz-backend` | Standalone service primitives: boot-time Sentinel, required endpoint access |
+| `ansuz-ui` | Desktop and web adapter: deny-by-default capabilities, test harness, Dioxus `ScreenView` |
+| `ansuz-tui` | Terminal renderer, ratatui drawing and key mapping for the fixed `Screen` vocabulary |
+| `ansuz-backend` | Standalone service: boot-time Sentinel, required endpoint access, Salvo guard |
+| `ansuz-macros` | The `#[endpoint]` attribute: an endpoint must declare `public` or `requires` |
 | `ansuz-config` | Layered typed config: `Ansuz.toml`, `ANSUZ_*`, flags |
 | `ansuz-data` | Optional SeaORM data layer, migrations mandatory |
 | `ansuz-sync` | Opt-in offline queue and last-write-wins merge |

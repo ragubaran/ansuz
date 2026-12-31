@@ -18,10 +18,11 @@ The words MUST, MUST NOT and SHOULD are used as in RFC 2119.
 | Crate | Role | Depends on (Ansuz) | External dependencies |
 | --- | --- | --- | --- |
 | `ansuz-core` | Headless core: `App`, `Effect`, `Screen`, typestate, parity | none | none |
-| `ansuz-ui` | Desktop and web adapter: capability guard, test harness | `ansuz-core` | none yet |
-| `ansuz-tui` | Terminal renderer for the `Screen` vocabulary | `ansuz-core` | none yet |
-| `ansuz-sync` | Opt-in offline queue and conflict resolution | `ansuz-core` | none |
-| `ansuz-backend` | Standalone service primitives: Sentinel, access rules | none | none yet |
+| `ansuz-ui` | Desktop and web adapter: capability guard, test harness, Dioxus `ScreenView` | `ansuz-core` | `dioxus` |
+| `ansuz-tui` | Terminal renderer, ratatui drawing and key mapping for the `Screen` vocabulary | `ansuz-core` | `ratatui` |
+| `ansuz-sync` | Opt-in offline queue, HLC clock, last-write-wins merge, transport seam | `ansuz-core` | none |
+| `ansuz-backend` | Standalone service: Sentinel, access rules, `#[endpoint]`, Salvo guard | `ansuz-macros` | `salvo` |
+| `ansuz-macros` | The `#[endpoint]` attribute (re-exported by `ansuz-backend`) | none | `syn`, `quote`, `proc-macro2` |
 | `ansuz-config` | Layered typed configuration | none | `figment`, `serde` |
 | `ansuz-data` | Optional data layer, migrations mandatory | none | `sea-orm`, `sea-orm-migration` |
 
@@ -124,7 +125,17 @@ terminal code.
   `ScheduleAfter`, `PersistLocal` and `Custom` effects for the host. `view_model()` and
   `current_screen()` expose snapshots. No browser or webview is needed, so an agent can verify a
   change cheaply.
-- Not built: Tauri and Dioxus wiring. The crate currently has no dependency on either.
+- `CapabilityDeniedError` implements `Display` and `Error`, so a Tauri command can return the
+  denial as a string.
+- `ScreenView<A>` is a Dioxus component that renders any `Screen<A>` and reports the user's choice
+  through `on_action: EventHandler<A>`. The same component serves the web SPA and the desktop
+  webview, so a standard screen needs no per-screen markup. A form's fields render read-only: the
+  `Screen` vocabulary has no field-edit action, so an app that needs editable inputs writes its own
+  component for that screen. Rendering is tested through Dioxus SSR; clicks are not.
+- Tauri wiring is a pattern, not a dependency. In each Tauri command, call
+  `manifest.authorize("command_name", CAPABILITY).map_err(|e| e.to_string())?` before doing work;
+  Tauri's own capability files stay the compile-time layer. The Tauri crate is not part of this
+  workspace because it needs the platform WebView libraries, which the build VM does not have.
 
 ### 3.2 `ansuz-tui` (terminal)
 
@@ -138,7 +149,13 @@ terminal code.
   `Err(MissingCeilingReasonError)` unless the reason starts with `NAMED_CEILING_PREFIX`
   (`ansuz: generic Screen vocabulary covers forms/lists/tables; custom layouts need a manual ansuz-tui view`).
   The override stays visible in review instead of becoming the norm.
-- Not built: drawing a `TerminalFrame` with ratatui, and using `width` for wrapping.
+- `render_screen` hard-wraps any line longer than `width` characters (width 0 disables wrapping).
+  It counts `char`s, not display cells, so wide glyphs can overflow.
+- `draw(frame, &TerminalFrame)` paints a rendered frame into a ratatui `Frame`; `draw_screen(frame,
+  &Screen)` renders at the frame's width first. A ratatui `TestBackend` test asserts the buffer.
+- `action_for_key(&Screen, KeyCode) -> Option<A>` maps a key to the action the screen declares:
+  Enter submits a form or activates the selected list row; `y` and `n` answer a confirm; tables and
+  logs take no keys. The app owns the terminal event loop.
 
 ## 4. Backend (`ansuz-backend`)
 
@@ -181,8 +198,78 @@ registered, not the concrete URL:
 | `Requires(p)` and `p` is in `granted` | `Ok(())` |
 | `Requires(p)` and `p` is not granted | `Err(AccessError::MissingPermission(p))` |
 
-Planned: Salvo integration, OpenAPI from the same signature, and `#[requires("...")]` /
-`#[public]` attributes that generate the descriptor.
+### 4.3 `#[endpoint]`
+
+`#[endpoint(...)]` (from `ansuz-macros`, re-exported as `ansuz_backend::endpoint`) generates the
+descriptor so nobody writes it by hand:
+
+```rust
+use ansuz_backend::endpoint;
+
+#[endpoint(method = "POST", path = "/v1/orders", requires = "orders:write",
+           capabilities(DatabasePool))]
+async fn create_order() { /* handler body */ }
+
+// Generated beside it, with the handler's visibility:
+// fn create_order_endpoint() -> EndpointDescriptor
+```
+
+The macro fails the build, with a message that names the fix, when:
+
+| Mistake | Error says |
+| --- | --- |
+| Neither `public` nor `requires` | the endpoint must declare its access |
+| Both `public` and `requires` | choose one, not both |
+| Permission not shaped `resource:action` | write it as `"resource:action"` |
+| `method` missing, not upper case, or not a standard verb | method must be one of GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS |
+| `path` missing or not starting with `/` | path must start with `/` |
+| Unknown argument, or applied to a non-function | unknown argument; expected method, path, public, requires or capabilities(..) |
+
+This is a single macro instead of separate `#[requires]` and `#[public]` attributes because a
+standalone attribute cannot detect an endpoint that has none.
+
+### 4.4 Request matching and the Salvo guards
+
+`VerifiedService::authorize_request(method, concrete_path, granted)` matches a real URL against the
+registered templates:
+
+- **Canonical paths only.** A path must start with `/`, have no trailing slash (the root is fine),
+  no empty segment, no `.` or `..` segment, and no `%XX` escape that decodes to a letter, digit,
+  `-._~` or `/` (so `%61dmin` and `%2F` are refused; `%20` is data and passes). Anything else returns
+  `AccessError::NonCanonicalPath`. This keeps the matcher and the router from reading one URL two
+  ways.
+- **Most specific match wins, whatever the registration order.** Segment by segment a literal beats
+  `{name}` (one non-empty segment), which beats a trailing `{*name}` (the rest of the path).
+- **Ties fail closed.** If several endpoints are equally specific, every one of them must pass.
+
+Two Salvo hoops apply it:
+
+| Hoop | What it does | Use it for |
+| --- | --- | --- |
+| `AccessGuard::new(verified)` | Re-reads the request URL and applies `authorize_request` to every request | Deny by default: a route Salvo serves that was never registered gets 403 |
+| `RouteGuard::from(&descriptor)` | Carries one endpoint's own `Access` and runs on the route Salvo actually matched | Exact enforcement: it never parses the URL, so it cannot disagree with the router |
+
+```rust
+Router::new()
+    .hoop(login)                              // your auth: depot.insert_typed(Granted(vec![..]))
+    .hoop(AccessGuard::new(verified))         // safety net for every route
+    .push(Router::with_path("v1/orders/{id}")
+        .hoop(RouteGuard::from(&get_order_endpoint()))   // exact, per route
+        .get(get_order))
+```
+
+| Request | Response |
+| --- | --- |
+| Public endpoint | passes |
+| Required permission is in `Granted` | passes |
+| Permission missing, or `Granted` never injected | `403 Forbidden`, body `forbidden` |
+| Route exists in Salvo but was not registered with Ansuz (`AccessGuard`) | `403 Forbidden` |
+| Non-canonical path (`AccessGuard`) | `403 Forbidden` |
+| No route in Salvo at all | `404` from Salvo |
+
+The response never names the missing permission. OpenAPI generation is Salvo's own `#[endpoint]`;
+stacking it with Ansuz's is not tested. Salvo may normalise a path in ways this crate does not know
+about, which is why `RouteGuard` exists: put it on every route that matters.
 
 ## 5. Data (`ansuz-data`)
 
@@ -197,6 +284,8 @@ let rows = Note::find().all(db.conn()).await?;
 - The URL scheme selects the backend (`sqlite://`, `postgres://`). Cargo features select which
   drivers are compiled: `sqlite` (default) and `postgres`.
 - `DbErr` and `MigratorTrait` are re-exported.
+- A Postgres test runs with `--features postgres` when `ANSUZ_TEST_POSTGRES_URL` is set; it was
+  verified against a throwaway Postgres 16 container.
 - Migrations are mandatory: there is no constructor that skips them.
 
 ## 6. Configuration (`ansuz-config`)
@@ -221,27 +310,36 @@ Opt-in. An app that never needs sync never depends on this crate.
 | Type | Behaviour |
 | --- | --- |
 | `HlcTimestamp { wall_millis, logical_counter, node_id }` | Ordered by those fields in that order, so ties break deterministically |
+| `HlcClock::new(node, max_drift_ms)` | `tick(now)` issues a timestamp for a local event; `observe(&remote, now)` issues one that sorts after the remote timestamp and all local history. Both stay monotonic when host time stalls or goes backwards, and an exhausted counter advances the wall time by 1 ms instead of repeating |
+| `HlcClock::admit` | Refuses a remote timestamp more than `max_drift_ms` ahead of host time (`ClockDrift`), leaving the clock unchanged; `observe` calls it. Call it before `LwwRegister::merge` too: one far-future timestamp would otherwise win every merge forever |
 | `LwwRegister<T>` | `merge(value, timestamp)` keeps the higher timestamp and returns whether it changed; order-independent and idempotent |
 | `OfflineQueue<Op>` | `enqueue` returns a sequence id starting at 1; `acknowledge_through(id)` drops everything up to `id`; `pending()` is FIFO |
-
-Planned: carry sync as `Effect::Custom`, persistence, and a transport.
+| `Transport<Op>` | The app implements `send(&[QueuedMutation<Op>]) -> Result<u64, Error>`, returning the highest sequence id the server accepted. The framework ships no network client |
+| `OfflineQueue::flush` | Sends everything pending, drops what the server accepted, keeps all of it on error |
+| `SyncEffect<Op>` | The `Effect::Custom` payload: `Enqueue { operation, timestamp }` or `Flush`; the shell passes it to `OfflineQueue::handle` |
+| `snapshot` / `restore` | Text snapshot for `Effect::PersistLocal`; the app supplies `encode` and `decode` for its operations. `restore` returns `SnapshotError { line }` naming the first malformed line |
 
 ## 8. Not enforced yet
 
 These are stated here so nothing in the docs claims more than the tooling checks.
 
 - Slice indexing. `clippy::indexing_slicing` is not enabled.
-- Render and event contexts have public `new()` constructors, so the split is a convention a
-  determined caller can bypass. Sealing them is planned.
-- The raw database connection type is not banned by Clippy outside `ansuz-data`; only the
-  `cargo-deny` dependency rule applies.
+- The render and event contexts are protected by a Clippy ban, not by the type system: any code
+  that allows `clippy::disallowed_methods` can still create one.
 - `cargo-deny` advisories are not part of the verification command.
 - The coverage gate measures the workspace total, not each crate or file, and the lines of the
   tests themselves count toward it (stable Rust cannot exclude `#[cfg(test)]` bodies). Add
   `--fail-under-file-lines 90` for a per-file floor.
 - Ansuz cannot force an app to run the gate. An app is bound once it calls the shared workflow and
   marks the check required in branch protection.
-- Tauri, Dioxus, ratatui drawing, Salvo and the `#[requires]` macro are not wired in.
+- Tauri is documented as a pattern but not built here (the build VM has no WebView libraries), and
+  Dioxus rendering is tested through SSR only, not in a browser or webview.
+- `ansuz-sync` has no network transport and no storage backend; the app supplies both. `merge`
+  trusts its timestamp: nothing forces a caller to run `HlcClock::admit` first.
+- `AccessGuard` authorizes the URL it re-reads, so a Salvo normalisation this crate does not know
+  about could still route differently. `RouteGuard` removes that risk but must be attached by hand.
+- Stacking Salvo's OpenAPI `#[endpoint]` with Ansuz's has not been tested.
+- Miri, `cargo-mutants` and `cargo-semver-checks` are not run.
 
 ## 9. Guardrails
 
@@ -279,6 +377,11 @@ Each ban's message names the replacement.
 | `std::thread::sleep` | return `Effect::ScheduleAfter` from `update` |
 | `std::sync::Mutex` | state in the `Model`, mutated through actions |
 | `std::dbg` | structured tracing, or inspect the `ViewModel` in a test |
+| `RenderContext::new`, `EventContext::new` | receive the context as a parameter; only shells create one |
+| `sea_orm::DatabaseConnection` (type) | hold an `ansuz_data::Db` and pass `db.conn()` |
+
+The context and connection bans are lifted by a reasoned `#![allow]` in `ansuz-core`, `ansuz-ui`
+and `ansuz-data` respectively.
 
 ### 9.4 Dependency rules (`deny.toml`)
 
@@ -297,7 +400,12 @@ Unknown registries and git sources are denied; wildcard version requirements are
 | UI crates cannot reach the database driver | `cargo deny` wrapper list | `deny.toml` |
 | Configuration has one door | `figment` wrapper list, `set_var` ban | `deny.toml`, `clippy.toml` |
 | Migrations always run | `Db` obtainable only from `connect_and_migrate` | `ansuz-data` |
-| Every endpoint declares access | Required `access` field | `ansuz-backend` |
+| Every endpoint declares access | Required `access` field; `#[endpoint]` refuses a missing one | `ansuz-backend`, `ansuz-macros` |
+| Only shells create render and event contexts | `disallowed-methods` ban | `clippy.toml` |
+| Code holds a migrated `Db`, not a raw connection | `disallowed-types` ban | `clippy.toml` |
+| Requests to unregistered routes are denied | `AccessGuard` | `ansuz-backend` |
+| A route's permission cannot disagree with the router | `RouteGuard` on the matched route | `ansuz-backend` |
+| A hostile remote clock cannot drag local time forward | `HlcClock::admit` drift limit | `ansuz-sync` |
 | Unknown routes are denied | `authorize` returns `UnknownEndpoint` | `ansuz-backend` |
 | Missing capability aborts boot | Sentinel check in `build()` | `ansuz-backend` |
 | UI commands are deny by default | `CapabilityManifest::deny_all` | `ansuz-ui` |
@@ -311,8 +419,7 @@ Unit tests MUST cover at least 90% of lines, in the framework and in every app b
 
 - Measure: `cargo llvm-cov --workspace --fail-under-lines 90`, aliased as `cargo cov` in
   `.cargo/config.toml`. The command exits non-zero below the threshold, which fails the build.
-- Framework result on 2026-12-11: 99.5% of lines (634 lines, 3 missed); every crate is at 99% or
-  above.
+- Framework result: 99.0% of lines (16 of 1,617 missed); every file is at 89% or above.
 - Apps adopt the same gate by calling the shared workflow:
 
   ```yaml
@@ -335,7 +442,7 @@ The limits of this gate are listed in [Not enforced yet](#8-not-enforced-yet).
 | An action | Steps in 2.4.1 | Compiler, parity test |
 | A standard screen | Build a `Screen` value in `App::screen` | `render_screen` snapshot test |
 | A custom terminal screen | Implement `CustomTuiOverride` with the named-ceiling reason | `render_custom_override` |
-| A backend endpoint | Add an `EndpointDescriptor` with `access` and its capabilities | Required field, Sentinel |
+| A backend endpoint | Write `#[endpoint(method, path, public or requires, capabilities(..))]` on the handler, then register `<name>_endpoint()` | Macro errors, required field, Sentinel |
 | A database table | Add a migration to the app's `Migrator` | `connect_and_migrate` |
 | A config value | Add a field to the app's typed config struct | `load` fails naming the key |
 | A crate that uses SeaORM | Add it to the `sea-orm` wrapper list in `deny.toml` with a reason | `cargo deny` |

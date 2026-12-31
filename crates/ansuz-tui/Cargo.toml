@@ -9,6 +9,7 @@ description = "Generic terminal renderer and snapshot harness for the Ansuz Scre
 
 [dependencies]
 ansuz-core.workspace = true
+ratatui.workspace = true
 
 [lints]
 workspace = true

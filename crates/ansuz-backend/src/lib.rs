@@ -9,6 +9,13 @@
 
 use std::any::TypeId;
 
+// Lets `#[endpoint]` expansions name `::ansuz_backend` inside this crate's own tests.
+extern crate self as ansuz_backend;
+
+pub use ansuz_macros::endpoint;
+
+pub mod guard;
+
 /// Named runtime capability token required by one or more backend endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceCapability {
@@ -50,6 +57,10 @@ pub enum AccessError {
     UnknownEndpoint,
     /// The endpoint requires a permission the caller does not hold.
     MissingPermission(&'static str),
+    /// The path uses a spelling the router could read differently from this matcher: a trailing
+    /// or doubled slash, a dot segment, or an escape that decodes to a letter, digit, `-._~` or
+    /// `/`. It is denied, not guessed at.
+    NonCanonicalPath,
 }
 
 /// Endpoint descriptor carrying its route path, authorization and compile-time Sentinel requirements.
@@ -102,10 +113,118 @@ impl VerifiedService {
             .iter()
             .find(|e| e.method == method && e.path == path)
             .ok_or(AccessError::UnknownEndpoint)?;
-        match endpoint.access {
-            Access::Public => Ok(()),
-            Access::Requires(permission) if granted.contains(&permission) => Ok(()),
-            Access::Requires(permission) => Err(AccessError::MissingPermission(permission)),
+        check(endpoint.access, granted)
+    }
+
+    /// Like [`Self::authorize`], but takes the concrete request path (`/v1/orders/42`) and matches
+    /// it against the registered templates (`/v1/orders/{id}`).
+    ///
+    /// The most specific match wins regardless of registration order, segment by segment: a
+    /// literal beats `{param}`, which beats `{*rest}`. If several endpoints tie, every one of them
+    /// must pass. A path that is not in canonical form (see [`AccessError::NonCanonicalPath`]) is
+    /// denied before matching, so this matcher and the router cannot read it differently.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::authorize`], plus [`AccessError::NonCanonicalPath`].
+    pub fn authorize_request(
+        &self,
+        method: &str,
+        path: &str,
+        granted: &[&str],
+    ) -> Result<(), AccessError> {
+        if !is_canonical(path) {
+            return Err(AccessError::NonCanonicalPath);
+        }
+        let matches: Vec<_> = self
+            .endpoints
+            .iter()
+            .filter(|e| e.method == method)
+            .filter_map(|e| specificity(e.path, path).map(|score| (score, e)))
+            .collect();
+        let best = matches
+            .iter()
+            .map(|(score, _)| score)
+            .max()
+            .ok_or(AccessError::UnknownEndpoint)?;
+        matches
+            .iter()
+            .filter(|(score, _)| score == best)
+            .try_for_each(|(_, e)| check(e.access, granted))
+    }
+}
+
+pub(crate) fn check(access: Access, granted: &[&str]) -> Result<(), AccessError> {
+    match access {
+        Access::Public => Ok(()),
+        Access::Requires(permission) if granted.contains(&permission) => Ok(()),
+        Access::Requires(permission) => Err(AccessError::MissingPermission(permission)),
+    }
+}
+
+/// True when `path` has exactly one spelling: it starts with `/`, has no trailing slash (except
+/// the root), no empty or dot segments, and no `%XX` escape that decodes to a letter, digit,
+/// `-._~` or `/`. Other escapes (`%20`) are data and stay.
+fn is_canonical(path: &str) -> bool {
+    if path == "/" {
+        return true;
+    }
+    if !path.starts_with('/') || path.ends_with('/') {
+        return false;
+    }
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let decoded = bytes
+                .next()
+                .and_then(hex_digit)
+                .zip(bytes.next().and_then(hex_digit))
+                .map(|(high, low)| high * 16 + low);
+            match decoded {
+                Some(d) if !(d == b'/' || d.is_ascii_alphanumeric() || b"-._~".contains(&d)) => {}
+                _ => return false,
+            }
+        }
+    }
+    path.split('/')
+        .skip(1)
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    char::from(byte)
+        .to_digit(16)
+        .and_then(|digit| u8::try_from(digit).ok())
+}
+
+/// Per-segment score of how closely `template` matches `concrete` (literal 2, `{param}` 1,
+/// `{*rest}` 0), or `None` if it does not match. Scores compare segment by segment, so a more
+/// specific template always sorts higher. `{name}` matches one non-empty segment; a trailing
+/// `{*name}` matches the rest of the path.
+fn specificity(template: &str, concrete: &str) -> Option<Vec<u8>> {
+    let mut want = template.trim_matches('/').split('/');
+    let mut have = concrete.trim_matches('/').split('/');
+    let mut score = Vec::new();
+    loop {
+        match (want.next(), have.next()) {
+            (None, None) => return Some(score),
+            (Some(w), _) if w.starts_with("{*") => {
+                score.push(0);
+                return Some(score);
+            }
+            (Some(w), Some(h)) => {
+                if w.starts_with('{') && w.ends_with('}') {
+                    if h.is_empty() {
+                        return None;
+                    }
+                    score.push(1);
+                } else if w == h {
+                    score.push(2);
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
         }
     }
 }
@@ -235,6 +354,172 @@ mod tests {
                 required_capabilities: vec![],
             })
             .build()
+    }
+
+    #[endpoint(
+        method = "POST",
+        path = "/v1/orders",
+        requires = "orders:write",
+        capabilities(DatabasePool)
+    )]
+    #[allow(dead_code, reason = "only the generated descriptor is exercised")]
+    fn create_order() {}
+
+    #[test]
+    fn endpoint_macro_generates_a_descriptor() {
+        let descriptor = create_order_endpoint();
+        assert_eq!(descriptor.method, "POST");
+        assert_eq!(descriptor.path, "/v1/orders");
+        assert_eq!(descriptor.access, Access::Requires("orders:write"));
+        assert_eq!(
+            descriptor.required_capabilities,
+            vec![ServiceCapability::of::<DatabasePool>()]
+        );
+    }
+
+    #[test]
+    fn authorize_request_matches_templates_and_prefers_literals() -> Result<(), SentinelBootError> {
+        let route = |method, path, access| EndpointDescriptor {
+            method,
+            path,
+            access,
+            required_capabilities: vec![],
+        };
+        let service = ServiceBuilder::new()
+            .register_endpoint(route(
+                "GET",
+                "/v1/orders/{id}",
+                Access::Requires("orders:read"),
+            ))
+            .register_endpoint(route("GET", "/v1/orders/new", Access::Public))
+            .register_endpoint(route(
+                "GET",
+                "/files/{*rest}",
+                Access::Requires("files:read"),
+            ))
+            .register_endpoint(route("GET", "/", Access::Public))
+            .build()?;
+
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/42", &["orders:read"]),
+            Ok(())
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/42", &[]),
+            Err(AccessError::MissingPermission("orders:read"))
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/new", &[]),
+            Ok(())
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/files/a/b/c", &["files:read"]),
+            Ok(())
+        );
+        assert_eq!(service.authorize_request("GET", "/", &[]), Ok(()));
+        for unknown in ["/v1/orders", "/v1/orders/42/items", "/nope"] {
+            assert_eq!(
+                service.authorize_request("GET", unknown, &["orders:read"]),
+                Err(AccessError::UnknownEndpoint),
+                "{unknown}"
+            );
+        }
+        assert_eq!(
+            service.authorize_request("POST", "/v1/orders/42", &["orders:read"]),
+            Err(AccessError::UnknownEndpoint)
+        );
+        Ok(())
+    }
+
+    fn route(method: &'static str, path: &'static str, access: Access) -> EndpointDescriptor {
+        EndpointDescriptor {
+            method,
+            path,
+            access,
+            required_capabilities: vec![],
+        }
+    }
+
+    #[test]
+    fn non_canonical_paths_are_denied_before_matching() -> Result<(), SentinelBootError> {
+        let service = ServiceBuilder::new()
+            .register_endpoint(route("GET", "/v1/orders/{id}", Access::Public))
+            .register_endpoint(route(
+                "GET",
+                "/v1/orders/admin",
+                Access::Requires("admin:all"),
+            ))
+            .build()?;
+        for bad in [
+            "/v1/orders/admin/",
+            "/v1/orders/%61dmin",
+            "/v1/orders/%2Fadmin",
+            "/v1/orders//admin",
+            "//v1/orders/admin",
+            "/v1/orders/../admin",
+            "/v1/orders/./admin",
+            "/v1/orders/%zz",
+            "/v1/orders/%4",
+            "v1/orders/admin",
+            "",
+        ] {
+            assert_eq!(
+                service.authorize_request("GET", bad, &[]),
+                Err(AccessError::NonCanonicalPath),
+                "{bad:?}"
+            );
+        }
+        // An escape that is plain data stays valid.
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/a%20b", &[]),
+            Ok(())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn most_specific_route_wins_whatever_the_registration_order() -> Result<(), SentinelBootError> {
+        let permissive = route("GET", "/v1/{kind}/{id}", Access::Public);
+        let restricted = route("GET", "/v1/orders/{id}", Access::Requires("orders:read"));
+        for endpoints in [
+            [permissive.clone(), restricted.clone()],
+            [restricted, permissive],
+        ] {
+            let mut builder = ServiceBuilder::new();
+            for endpoint in endpoints {
+                builder = builder.register_endpoint(endpoint);
+            }
+            let service = builder.build()?;
+            assert_eq!(
+                service.authorize_request("GET", "/v1/orders/5", &[]),
+                Err(AccessError::MissingPermission("orders:read"))
+            );
+            assert_eq!(service.authorize_request("GET", "/v1/users/5", &[]), Ok(()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn equally_specific_routes_must_all_pass_and_params_need_a_value()
+    -> Result<(), SentinelBootError> {
+        let service = ServiceBuilder::new()
+            .register_endpoint(route("GET", "/a/{x}", Access::Public))
+            .register_endpoint(route("GET", "/a/{y}", Access::Requires("a:read")))
+            .register_endpoint(route("GET", "/{id}", Access::Public))
+            .build()?;
+        assert_eq!(
+            service.authorize_request("GET", "/a/1", &[]),
+            Err(AccessError::MissingPermission("a:read"))
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/a/1", &["a:read"]),
+            Ok(())
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/", &[]),
+            Err(AccessError::UnknownEndpoint)
+        );
+        Ok(())
     }
 
     #[test]

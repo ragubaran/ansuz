@@ -25,21 +25,29 @@ flowchart LR
     core["ansuz-core<br/>App, Effect, Screen, typestate"]
   end
   subgraph targets["Targets"]
-    ui["ansuz-ui<br/>capability guard, harness"]
-    tui["ansuz-tui<br/>Screen renderer"]
+    ui["ansuz-ui<br/>capability guard, harness, ScreenView"]
+    tui["ansuz-tui<br/>Screen renderer, ratatui, keys"]
   end
   subgraph optional["Optional"]
-    sync["ansuz-sync<br/>offline queue, LWW"]
-    backend["ansuz-backend<br/>Sentinel, access rules"]
+    sync["ansuz-sync<br/>offline queue, HLC, LWW"]
+    backend["ansuz-backend<br/>Sentinel, access, Salvo guard"]
+    macros["ansuz-macros<br/>endpoint attribute"]
     data["ansuz-data<br/>SeaORM, migrations"]
   end
   config["ansuz-config<br/>layered config"]
   figment{{"figment"}}
   seaorm{{"sea-orm"}}
+  dioxus{{"dioxus"}}
+  ratatui{{"ratatui"}}
+  salvo{{"salvo"}}
 
   ui --> core
   tui --> core
   sync --> core
+  ui --> dioxus
+  tui --> ratatui
+  backend --> macros
+  backend --> salvo
   config --> figment
   data --> seaorm
   ui -. "banned" .-> backend
@@ -61,14 +69,14 @@ flowchart TB
 
   subgraph desktop["Desktop"]
     tauri["Tauri 2 shell<br/>deny-by-default capabilities"]:::planned
-    dioxus_d["Dioxus UI"]:::planned
+    dioxus_d["Dioxus ScreenView"]
   end
   subgraph web["Web SPA"]
-    dioxus_w["Dioxus WASM + router"]:::planned
+    dioxus_w["Dioxus ScreenView on WASM"]
   end
   subgraph terminal["Terminal"]
     tui["ansuz-tui render_screen"]
-    ratatui["ratatui drawing"]:::planned
+    ratatui["ratatui draw_screen<br/>action_for_key"]
   end
 
   vm --> dioxus_d
@@ -166,8 +174,9 @@ flowchart TB
   end
 
   b6 --> r1
-  attrs["requires and public attributes<br/>generate the descriptor"]:::planned -.-> b3
-  salvo["Salvo router and OpenAPI"]:::planned -.-> b6
+  attrs["endpoint attribute<br/>generates the descriptor"] -.-> b3
+  b6 -.-> guard["AccessGuard Salvo hoop<br/>403 on deny, canonical paths only"]
+  b3 -.-> route["RouteGuard per route<br/>no URL parsing, cannot disagree with the router"]
 
   classDef planned stroke-dasharray: 5 5;
 ```
@@ -236,13 +245,16 @@ flowchart LR
 
 ```mermaid
 flowchart TB
+  clock["HlcClock tick"] --> enq
   edit["local mutation"] --> enq["OfflineQueue::enqueue<br/>sequence id, HlcTimestamp"]
   enq --> pending["pending in FIFO order"]
-  pending --> send["send when online"]:::planned
+  pending --> send["flush through Transport<br/>app supplies the network"]
   send --> ack["server acknowledges up to N"]
   ack --> prune["acknowledge_through N<br/>drops entries up to N"]
 
-  remote["remote value + HlcTimestamp"] --> merge["LwwRegister::merge"]
+  remote["remote value + HlcTimestamp"] --> admit{"HlcClock admit:<br/>within max drift of now?"}
+  admit -->|"no"| drift["ClockDrift, clock unchanged"]
+  admit -->|"yes"| merge["LwwRegister::merge"]
   merge --> cmp{"remote timestamp higher?<br/>wall, then counter, then node id"}
   cmp -->|"yes"| take["take remote value, return true"]
   cmp -->|"no"| keep["keep local value, return false"]
@@ -264,7 +276,7 @@ flowchart TB
   r4["4. clippy.toml bans<br/>each message names the replacement"]
   r5["5. cargo-deny rules<br/>crate boundaries, wrapper lists, licences"]
   r6["6. Tests<br/>parity, snapshots, harness, 90% line coverage gate"]
-  r7["7. Verification tools<br/>Miri, mutants, semver-checks"]:::planned
+  r7["7. Verification tools<br/>Miri, mutants, semver-checks (not run yet)"]:::planned
   r8["8. AGENTS.md<br/>only what no tool can express"]
   r1 --> r2 --> r3 --> r4 --> r5 --> r6 --> r7 --> r8
 

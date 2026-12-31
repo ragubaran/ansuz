@@ -8,6 +8,11 @@
 //! `deny.toml` lists the crates allowed to depend on `sea-orm`, so a UI or terminal crate
 //! cannot reach the database driver directly.
 
+#![allow(
+    clippy::disallowed_types,
+    reason = "ansuz-data is the one place allowed to name the raw connection type"
+)]
+
 pub use sea_orm::DbErr;
 use sea_orm::{Database, DatabaseConnection};
 pub use sea_orm_migration::MigratorTrait;
@@ -90,6 +95,18 @@ mod tests {
     #[tokio::test]
     async fn db_comes_back_with_migrations_applied() -> Result<(), DbErr> {
         let db = connect_and_migrate::<Good>("sqlite::memory:").await?;
+        assert_eq!(Good::get_applied_migrations(db.conn()).await?.len(), 1);
+        Ok(())
+    }
+
+    /// Runs only with `--features postgres` and `ANSUZ_TEST_POSTGRES_URL` pointing at a server.
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn postgres_applies_migrations_when_a_server_is_configured() -> Result<(), DbErr> {
+        let Ok(url) = std::env::var("ANSUZ_TEST_POSTGRES_URL") else {
+            return Ok(());
+        };
+        let db = connect_and_migrate::<Good>(&url).await?;
         assert_eq!(Good::get_applied_migrations(db.conn()).await?.len(), 1);
         Ok(())
     }

@@ -7,5 +7,13 @@ license.workspace = true
 repository.workspace = true
 description = "Headless backend capability Sentinel and route verification for Ansuz services."
 
+[dependencies]
+ansuz-macros.workspace = true
+salvo.workspace = true
+
+[dev-dependencies]
+salvo = { workspace = true, features = ["test"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lints]
 workspace = true
