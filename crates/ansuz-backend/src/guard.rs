@@ -6,14 +6,19 @@
 //! Router::new().hoop(login).hoop(AccessGuard::new(service)).push(routes)
 //! ```
 //!
-//! A request whose route was not registered with Ansuz, or whose caller lacks the required
-//! permission, gets `403 Forbidden`. Salvo itself still answers `404` for paths with no route.
+//! A request whose route was not registered with Ansuz, whose caller lacks the required
+//! permission, or whose path is not in canonical form, gets `403 Forbidden`. Salvo itself still
+//! answers `404` for paths with no route.
+//!
+//! [`AccessGuard`] re-reads the URL, so it is a deny-by-default net. For exact enforcement, also put
+//! a [`RouteGuard`] on each route: it carries the endpoint's own access and runs on whichever route
+//! Salvo actually matched, so the two cannot disagree about the path.
 
 use std::sync::Arc;
 
 use salvo::{Depot, FlowCtrl, Handler, Request, Response, async_trait, http::StatusCode};
 
-use crate::VerifiedService;
+use crate::{Access, EndpointDescriptor, VerifiedService, check};
 
 /// Permissions the caller holds. An authentication hoop injects this before [`AccessGuard`] runs;
 /// without it the caller holds nothing.
@@ -53,6 +58,52 @@ impl Handler for AccessGuard {
             .authorize_request(req.method().as_str(), req.uri().path(), &granted)
             .is_err()
         {
+            res.status_code(StatusCode::FORBIDDEN);
+            res.render("forbidden");
+            ctrl.skip_rest();
+        }
+    }
+}
+
+/// Salvo hoop that enforces one endpoint's [`Access`] on the route it is attached to.
+///
+/// ```ignore
+/// Router::with_path("v1/orders/{id}")
+///     .hoop(RouteGuard::from(&get_order_endpoint()))
+///     .get(get_order)
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteGuard {
+    access: Access,
+}
+
+impl RouteGuard {
+    /// Guards a route with `access`.
+    #[must_use]
+    pub const fn new(access: Access) -> Self {
+        Self { access }
+    }
+}
+
+impl From<&EndpointDescriptor> for RouteGuard {
+    fn from(endpoint: &EndpointDescriptor) -> Self {
+        Self::new(endpoint.access)
+    }
+}
+
+#[async_trait]
+impl Handler for RouteGuard {
+    async fn handle(
+        &self,
+        _req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        let granted: Vec<&str> = depot
+            .get_typed::<Granted>()
+            .map_or_default(|g| g.0.iter().map(String::as_str).collect());
+        if check(self.access, &granted).is_err() {
             res.status_code(StatusCode::FORBIDDEN);
             res.render("forbidden");
             ctrl.skip_rest();
@@ -142,5 +193,80 @@ mod tests {
             Some(StatusCode::NOT_FOUND)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn guard_denies_paths_the_router_might_read_differently() -> Result<(), SentinelBootError>
+    {
+        let service = app()?;
+        // Dot segments are covered in the matcher tests: the test client resolves them first.
+        for path in ["/v1/orders/42/", "/v1/orders/%34%32", "//v1/health"] {
+            assert_eq!(
+                status(&service, path, Some("orders:read")).await,
+                Some(StatusCode::FORBIDDEN),
+                "{path}"
+            );
+        }
+        Ok(())
+    }
+
+    #[handler]
+    fn admin_page() -> &'static str {
+        "admin"
+    }
+
+    #[handler]
+    fn item_page() -> &'static str {
+        "item"
+    }
+
+    #[tokio::test]
+    async fn route_guard_protects_the_route_salvo_matched_however_the_path_is_spelled() {
+        use salvo::test::ResponseExt;
+
+        let router = Router::new()
+            .hoop(login)
+            .push(
+                Router::with_path("v1/orders/admin")
+                    .hoop(RouteGuard::new(Access::Requires("admin:all")))
+                    .get(admin_page),
+            )
+            .push(Router::with_path("v1/orders/{id}").get(item_page));
+        let service = Service::new(router);
+
+        for path in [
+            "/v1/orders/admin",
+            "/v1/orders/%61dmin",
+            "/v1/orders/admin/",
+        ] {
+            let mut res = TestClient::get(format!("http://127.0.0.1:5801{path}"))
+                .send(&service)
+                .await;
+            let body = res.take_string().await.unwrap_or_default();
+            assert_ne!(
+                body, "admin",
+                "{path} reached the admin page without permission"
+            );
+        }
+
+        let mut res = TestClient::get("http://127.0.0.1:5801/v1/orders/admin")
+            .add_header("x-permissions", "admin:all", true)
+            .send(&service)
+            .await;
+        assert_eq!(res.take_string().await.unwrap_or_default(), "admin");
+    }
+
+    #[test]
+    fn route_guard_takes_its_access_from_the_endpoint_descriptor() {
+        let descriptor = EndpointDescriptor {
+            method: "GET",
+            path: "/x",
+            access: Access::Public,
+            required_capabilities: vec![],
+        };
+        assert_eq!(
+            RouteGuard::from(&descriptor),
+            RouteGuard::new(Access::Public)
+        );
     }
 }

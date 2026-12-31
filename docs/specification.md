@@ -228,19 +228,34 @@ The macro fails the build, with a message that names the fix, when:
 This is a single macro instead of separate `#[requires]` and `#[public]` attributes because a
 standalone attribute cannot detect an endpoint that has none.
 
-### 4.4 Request matching and the Salvo guard
+### 4.4 Request matching and the Salvo guards
 
 `VerifiedService::authorize_request(method, concrete_path, granted)` matches a real URL against the
-registered templates: `{name}` matches one segment, a trailing `{*name}` matches the rest, and a
-literal route beats a template (`/v1/orders/new` is not swallowed by `/v1/orders/{id}`).
+registered templates:
 
-`guard::AccessGuard` is a Salvo hoop that applies it to every request:
+- **Canonical paths only.** A path must start with `/`, have no trailing slash (the root is fine),
+  no empty segment, no `.` or `..` segment, and no `%XX` escape that decodes to a letter, digit,
+  `-._~` or `/` (so `%61dmin` and `%2F` are refused; `%20` is data and passes). Anything else returns
+  `AccessError::NonCanonicalPath`. This keeps the matcher and the router from reading one URL two
+  ways.
+- **Most specific match wins, whatever the registration order.** Segment by segment a literal beats
+  `{name}` (one non-empty segment), which beats a trailing `{*name}` (the rest of the path).
+- **Ties fail closed.** If several endpoints are equally specific, every one of them must pass.
+
+Two Salvo hoops apply it:
+
+| Hoop | What it does | Use it for |
+| --- | --- | --- |
+| `AccessGuard::new(verified)` | Re-reads the request URL and applies `authorize_request` to every request | Deny by default: a route Salvo serves that was never registered gets 403 |
+| `RouteGuard::from(&descriptor)` | Carries one endpoint's own `Access` and runs on the route Salvo actually matched | Exact enforcement: it never parses the URL, so it cannot disagree with the router |
 
 ```rust
 Router::new()
-    .hoop(login)                          // your auth: depot.insert_typed(Granted(vec![..]))
-    .hoop(AccessGuard::new(verified))
-    .push(routes)
+    .hoop(login)                              // your auth: depot.insert_typed(Granted(vec![..]))
+    .hoop(AccessGuard::new(verified))         // safety net for every route
+    .push(Router::with_path("v1/orders/{id}")
+        .hoop(RouteGuard::from(&get_order_endpoint()))   // exact, per route
+        .get(get_order))
 ```
 
 | Request | Response |
@@ -248,11 +263,13 @@ Router::new()
 | Public endpoint | passes |
 | Required permission is in `Granted` | passes |
 | Permission missing, or `Granted` never injected | `403 Forbidden`, body `forbidden` |
-| Route exists in Salvo but was not registered with Ansuz | `403 Forbidden` |
+| Route exists in Salvo but was not registered with Ansuz (`AccessGuard`) | `403 Forbidden` |
+| Non-canonical path (`AccessGuard`) | `403 Forbidden` |
 | No route in Salvo at all | `404` from Salvo |
 
 The response never names the missing permission. OpenAPI generation is Salvo's own `#[endpoint]`;
-stacking it with Ansuz's is not tested.
+stacking it with Ansuz's is not tested. Salvo may normalise a path in ways this crate does not know
+about, which is why `RouteGuard` exists: put it on every route that matters.
 
 ## 5. Data (`ansuz-data`)
 
@@ -293,7 +310,8 @@ Opt-in. An app that never needs sync never depends on this crate.
 | Type | Behaviour |
 | --- | --- |
 | `HlcTimestamp { wall_millis, logical_counter, node_id }` | Ordered by those fields in that order, so ties break deterministically |
-| `HlcClock` | `tick(now)` issues a timestamp for a local event; `observe(&remote, now)` issues one that sorts after the remote timestamp and all local history. Both stay monotonic when host time stalls or goes backwards |
+| `HlcClock::new(node, max_drift_ms)` | `tick(now)` issues a timestamp for a local event; `observe(&remote, now)` issues one that sorts after the remote timestamp and all local history. Both stay monotonic when host time stalls or goes backwards, and an exhausted counter advances the wall time by 1 ms instead of repeating |
+| `HlcClock::admit` | Refuses a remote timestamp more than `max_drift_ms` ahead of host time (`ClockDrift`), leaving the clock unchanged; `observe` calls it. Call it before `LwwRegister::merge` too: one far-future timestamp would otherwise win every merge forever |
 | `LwwRegister<T>` | `merge(value, timestamp)` keeps the higher timestamp and returns whether it changed; order-independent and idempotent |
 | `OfflineQueue<Op>` | `enqueue` returns a sequence id starting at 1; `acknowledge_through(id)` drops everything up to `id`; `pending()` is FIFO |
 | `Transport<Op>` | The app implements `send(&[QueuedMutation<Op>]) -> Result<u64, Error>`, returning the highest sequence id the server accepted. The framework ships no network client |
@@ -316,7 +334,10 @@ These are stated here so nothing in the docs claims more than the tooling checks
   marks the check required in branch protection.
 - Tauri is documented as a pattern but not built here (the build VM has no WebView libraries), and
   Dioxus rendering is tested through SSR only, not in a browser or webview.
-- `ansuz-sync` has no network transport and no storage backend; the app supplies both.
+- `ansuz-sync` has no network transport and no storage backend; the app supplies both. `merge`
+  trusts its timestamp: nothing forces a caller to run `HlcClock::admit` first.
+- `AccessGuard` authorizes the URL it re-reads, so a Salvo normalisation this crate does not know
+  about could still route differently. `RouteGuard` removes that risk but must be attached by hand.
 - Stacking Salvo's OpenAPI `#[endpoint]` with Ansuz's has not been tested.
 - Miri, `cargo-mutants` and `cargo-semver-checks` are not run.
 
@@ -383,6 +404,8 @@ Unknown registries and git sources are denied; wildcard version requirements are
 | Only shells create render and event contexts | `disallowed-methods` ban | `clippy.toml` |
 | Code holds a migrated `Db`, not a raw connection | `disallowed-types` ban | `clippy.toml` |
 | Requests to unregistered routes are denied | `AccessGuard` | `ansuz-backend` |
+| A route's permission cannot disagree with the router | `RouteGuard` on the matched route | `ansuz-backend` |
+| A hostile remote clock cannot drag local time forward | `HlcClock::admit` drift limit | `ansuz-sync` |
 | Unknown routes are denied | `authorize` returns `UnknownEndpoint` | `ansuz-backend` |
 | Missing capability aborts boot | Sentinel check in `build()` | `ansuz-backend` |
 | UI commands are deny by default | `CapabilityManifest::deny_all` | `ansuz-ui` |
@@ -396,7 +419,7 @@ Unit tests MUST cover at least 90% of lines, in the framework and in every app b
 
 - Measure: `cargo llvm-cov --workspace --fail-under-lines 90`, aliased as `cargo cov` in
   `.cargo/config.toml`. The command exits non-zero below the threshold, which fails the build.
-- Framework result: 98.8% of lines (16 of 1,376 missed); every file is at 89% or above.
+- Framework result: 99.0% of lines (16 of 1,617 missed); every file is at 89% or above.
 - Apps adopt the same gate by calling the shared workflow:
 
   ```yaml

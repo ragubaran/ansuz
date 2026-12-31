@@ -175,7 +175,8 @@ flowchart TB
 
   b6 --> r1
   attrs["endpoint attribute<br/>generates the descriptor"] -.-> b3
-  b6 -.-> guard["AccessGuard Salvo hoop<br/>403 on deny"]
+  b6 -.-> guard["AccessGuard Salvo hoop<br/>403 on deny, canonical paths only"]
+  b3 -.-> route["RouteGuard per route<br/>no URL parsing, cannot disagree with the router"]
 
   classDef planned stroke-dasharray: 5 5;
 ```
@@ -251,7 +252,9 @@ flowchart TB
   send --> ack["server acknowledges up to N"]
   ack --> prune["acknowledge_through N<br/>drops entries up to N"]
 
-  remote["remote value + HlcTimestamp"] --> merge["LwwRegister::merge"]
+  remote["remote value + HlcTimestamp"] --> admit{"HlcClock admit:<br/>within max drift of now?"}
+  admit -->|"no"| drift["ClockDrift, clock unchanged"]
+  admit -->|"yes"| merge["LwwRegister::merge"]
   merge --> cmp{"remote timestamp higher?<br/>wall, then counter, then node id"}
   cmp -->|"yes"| take["take remote value, return true"]
   cmp -->|"no"| keep["keep local value, return false"]

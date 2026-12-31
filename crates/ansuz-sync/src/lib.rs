@@ -30,21 +30,38 @@ impl HlcTimestamp {
     }
 }
 
+/// A remote timestamp is further ahead of this node's clock than the configured drift allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClockDrift {
+    /// Wall time claimed by the remote timestamp.
+    pub remote_wall: InstantMillis,
+    /// This node's host time when it arrived.
+    pub now: InstantMillis,
+    /// The largest lead, in milliseconds, that is accepted.
+    pub max_drift_ms: u64,
+}
+
 /// Issues monotonic [`HlcTimestamp`]s for one node, so a clock that stalls or runs backwards
 /// never produces a timestamp that sorts before an earlier one.
+///
+/// Remote timestamps further ahead of host time than `max_drift_ms` are refused: accepting one
+/// would drag every later local timestamp, and every last-write-wins merge, into that future.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HlcClock {
     node_id: String,
+    max_drift_ms: u64,
     last_wall: InstantMillis,
     last_counter: u32,
 }
 
 impl HlcClock {
-    /// Creates a clock for `node_id` that has not issued a timestamp yet.
+    /// Creates a clock for `node_id` that accepts remote timestamps at most `max_drift_ms` ahead of
+    /// host time.
     #[must_use]
-    pub const fn new(node_id: String) -> Self {
+    pub const fn new(node_id: String, max_drift_ms: u64) -> Self {
         Self {
             node_id,
+            max_drift_ms,
             last_wall: InstantMillis::from_millis(0),
             last_counter: 0,
         }
@@ -53,29 +70,63 @@ impl HlcClock {
     /// Timestamp for a local event at host time `now`.
     pub fn tick(&mut self, now: InstantMillis) -> HlcTimestamp {
         let wall = now.max(self.last_wall);
-        let counter = if wall == self.last_wall {
-            self.last_counter.saturating_add(1)
-        } else {
-            0
-        };
-        self.issue(wall, counter)
+        let seen = (wall == self.last_wall).then_some(self.last_counter);
+        self.issue(wall, seen)
     }
 
-    /// Timestamp for the event of receiving `remote` at host time `now`; it sorts after both the
-    /// remote timestamp and everything this node issued before.
-    pub fn observe(&mut self, remote: &HlcTimestamp, now: InstantMillis) -> HlcTimestamp {
+    /// Checks `remote` against the drift limit without changing the clock. Call it before
+    /// [`LwwRegister::merge`]: an unchecked far-future timestamp wins every merge forever.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockDrift`] if `remote` is ahead of `now` by more than the limit.
+    pub fn admit(&self, remote: &HlcTimestamp, now: InstantMillis) -> Result<(), ClockDrift> {
+        let limit = now.as_millis().saturating_add(self.max_drift_ms);
+        if remote.wall_millis.as_millis() > limit {
+            return Err(ClockDrift {
+                remote_wall: remote.wall_millis,
+                now,
+                max_drift_ms: self.max_drift_ms,
+            });
+        }
+        Ok(())
+    }
+
+    /// Timestamp for the event of receiving `remote` at host time `now`; it sorts after the remote
+    /// timestamp and everything this node issued before.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClockDrift`], leaving the clock unchanged, if `remote` fails [`Self::admit`].
+    pub fn observe(
+        &mut self,
+        remote: &HlcTimestamp,
+        now: InstantMillis,
+    ) -> Result<HlcTimestamp, ClockDrift> {
+        self.admit(remote, now)?;
         let wall = now.max(self.last_wall).max(remote.wall_millis);
-        let mut counter = 0;
-        if wall == self.last_wall {
-            counter = self.last_counter.saturating_add(1);
-        }
+        let mut seen = (wall == self.last_wall).then_some(self.last_counter);
         if wall == remote.wall_millis {
-            counter = counter.max(remote.logical_counter.saturating_add(1));
+            seen = seen.max(Some(remote.logical_counter));
         }
-        self.issue(wall, counter)
+        Ok(self.issue(wall, seen))
     }
 
-    fn issue(&mut self, wall: InstantMillis, counter: u32) -> HlcTimestamp {
+    /// Issues the next timestamp at `wall`, after the highest counter already used there. If that
+    /// counter is exhausted, the wall time advances by one millisecond instead of repeating.
+    fn issue(&mut self, wall: InstantMillis, seen: Option<u32>) -> HlcTimestamp {
+        let (wall, counter) = match seen {
+            None => (wall, 0),
+            Some(used) => used.checked_add(1).map_or_else(
+                || {
+                    (
+                        InstantMillis::from_millis(wall.as_millis().saturating_add(1)),
+                        0,
+                    )
+                },
+                |next| (wall, next),
+            ),
+        };
         self.last_wall = wall;
         self.last_counter = counter;
         HlcTimestamp::new(wall, counter, self.node_id.clone())
@@ -110,6 +161,8 @@ impl<T: Clone + PartialEq + Eq> LwwRegister<T> {
 
     /// Merges a remote state into `self`. The higher [`HlcTimestamp`] wins deterministically
     /// (commutativity, associativity, and idempotence hold across all merge orders).
+    ///
+    /// Check the remote timestamp with [`HlcClock::admit`] first; this method trusts it.
     pub fn merge(&mut self, remote_value: T, remote_timestamp: HlcTimestamp) -> bool {
         if remote_timestamp > self.timestamp {
             self.value = remote_value;
@@ -372,7 +425,7 @@ mod tests {
 
     #[test]
     fn clock_is_monotonic_when_host_time_stalls_or_goes_backwards() {
-        let mut clock = HlcClock::new(String::from("n"));
+        let mut clock = HlcClock::new(String::from("n"), 1_000);
         let a = clock.tick(InstantMillis::from_millis(100));
         let b = clock.tick(InstantMillis::from_millis(100));
         let c = clock.tick(InstantMillis::from_millis(90));
@@ -382,20 +435,68 @@ mod tests {
     }
 
     #[test]
-    fn observing_a_remote_timestamp_sorts_after_it_and_after_local_history() {
-        let mut clock = HlcClock::new(String::from("n"));
+    fn observing_a_remote_timestamp_sorts_after_it_and_after_local_history()
+    -> Result<(), ClockDrift> {
+        let mut clock = HlcClock::new(String::from("n"), 1_000);
         let local = clock.tick(InstantMillis::from_millis(100));
-        let ahead = clock.observe(&ts(500, 3), InstantMillis::from_millis(100));
+        let ahead = clock.observe(&ts(500, 3), InstantMillis::from_millis(100))?;
         assert!(ahead > ts(500, 3) && ahead > local);
-        let same_wall = clock.observe(&ts(500, 9), InstantMillis::from_millis(100));
+        let same_wall = clock.observe(&ts(500, 9), InstantMillis::from_millis(100))?;
         assert_eq!(same_wall.logical_counter, 10);
-        let behind = clock.observe(&ts(1, 0), InstantMillis::from_millis(100));
+        let behind = clock.observe(&ts(1, 0), InstantMillis::from_millis(100))?;
         assert!(behind > same_wall);
-        let later = clock.observe(&ts(1, 0), InstantMillis::from_millis(900));
+        let later = clock.observe(&ts(1, 0), InstantMillis::from_millis(900))?;
         assert_eq!(
             (later.wall_millis.as_millis(), later.logical_counter),
             (900, 0)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn far_future_timestamps_are_refused_and_leave_the_clock_untouched() {
+        let mut clock = HlcClock::new(String::from("n"), 1_000);
+        let before = clock.tick(InstantMillis::from_millis(100));
+        let snapshot = clock.clone();
+        let hostile = ts(u64::MAX, 0);
+
+        let expected = ClockDrift {
+            remote_wall: hostile.wall_millis,
+            now: InstantMillis::from_millis(100),
+            max_drift_ms: 1_000,
+        };
+        assert_eq!(
+            clock.admit(&hostile, InstantMillis::from_millis(100)),
+            Err(expected.clone())
+        );
+        assert_eq!(
+            clock.observe(&hostile, InstantMillis::from_millis(100)),
+            Err(expected)
+        );
+        assert_eq!(clock, snapshot);
+        assert_eq!(
+            clock.admit(&ts(1_100, 0), InstantMillis::from_millis(100)),
+            Ok(())
+        );
+        assert!(
+            clock
+                .admit(&ts(1_101, 0), InstantMillis::from_millis(100))
+                .is_err()
+        );
+        assert!(clock.tick(InstantMillis::from_millis(101)) > before);
+    }
+
+    #[test]
+    fn an_exhausted_counter_advances_the_wall_time_instead_of_repeating() {
+        let mut clock = HlcClock::new(String::from("n"), 1_000);
+        clock.last_wall = InstantMillis::from_millis(50);
+        clock.last_counter = u32::MAX;
+        let next = clock.tick(InstantMillis::from_millis(10));
+        assert_eq!(
+            (next.wall_millis.as_millis(), next.logical_counter),
+            (51, 0)
+        );
+        assert!(next > ts(50, u32::MAX));
     }
 
     struct Server {
