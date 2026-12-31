@@ -8,6 +8,7 @@
 //! the mandatory ceiling rationale so arbitrary per-screen overrides show up in review.
 
 use ansuz_core::Screen;
+use ratatui::{Frame, crossterm::event::KeyCode, widgets::Paragraph};
 use std::fmt::Write as _;
 
 /// Expected prefix for any custom terminal screen override rationale.
@@ -89,7 +90,74 @@ pub fn render_screen<A>(screen: &Screen<A>, width: u16) -> TerminalFrame {
         }
     }
 
-    TerminalFrame { width, lines }
+    TerminalFrame {
+        width,
+        lines: wrap(lines, width),
+    }
+}
+
+/// Hard-wraps lines longer than `width` characters. A width of 0 disables wrapping.
+// ponytail: counts `char`s, not display cells, so wide (CJK) glyphs can overflow; use
+// unicode-width if a terminal app needs them.
+fn wrap(lines: Vec<String>, width: u16) -> Vec<String> {
+    let width = usize::from(width);
+    if width == 0 {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .flat_map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            if chars.len() <= width {
+                vec![line]
+            } else {
+                chars.chunks(width).map(|c| c.iter().collect()).collect()
+            }
+        })
+        .collect()
+}
+
+/// Draws an already rendered frame into a ratatui [`Frame`].
+pub fn draw(frame: &mut Frame<'_>, rendered: &TerminalFrame) {
+    frame.render_widget(Paragraph::new(rendered.lines.join("\n")), frame.area());
+}
+
+/// Renders `screen` at the width of the ratatui frame, then draws it.
+pub fn draw_screen<A>(frame: &mut Frame<'_>, screen: &Screen<A>) {
+    let width = frame.area().width;
+    draw(frame, &render_screen(screen, width));
+}
+
+/// The action a key press triggers on `screen`, if any: Enter submits a form or activates the
+/// selected list row; `y` and `n` answer a confirm. Tables and logs take no keys.
+#[must_use]
+pub fn action_for_key<A: Clone>(screen: &Screen<A>, key: KeyCode) -> Option<A> {
+    match screen {
+        Screen::Form { on_submit, .. } => (key == KeyCode::Enter).then(|| on_submit.clone()),
+        Screen::List {
+            items, selected, ..
+        } => {
+            if key == KeyCode::Enter {
+                items.get(*selected).map(|item| item.on_select.clone())
+            } else {
+                None
+            }
+        }
+        Screen::Confirm {
+            on_confirm,
+            on_cancel,
+            ..
+        } => {
+            if key == KeyCode::Char('y') {
+                Some(on_confirm.clone())
+            } else if key == KeyCode::Char('n') {
+                Some(on_cancel.clone())
+            } else {
+                None
+            }
+        }
+        Screen::Table { .. } | Screen::Log { .. } => None,
+    }
 }
 
 /// Escape hatch for screens that genuinely exceed the fixed [`Screen`] vocabulary.
@@ -207,6 +275,95 @@ mod tests {
             render_screen(&log, 80).to_snapshot(),
             "=== [Log] Activity ===\n  001: started\n  002: synced"
         );
+    }
+
+    #[test]
+    fn long_lines_wrap_at_the_frame_width_and_zero_disables_wrapping() {
+        let log = Screen::<u8>::Log {
+            title: String::from("L"),
+            entries: vec![String::from("abcdefghij")],
+        };
+        let wrapped = render_screen(&log, 8);
+        assert_eq!(
+            wrapped.lines,
+            ["=== [Log", "] L ===", "  001: a", "bcdefghi", "j"]
+        );
+        assert_eq!(render_screen(&log, 0).lines.len(), 2);
+    }
+
+    #[test]
+    fn keys_map_to_the_actions_each_screen_declares() {
+        let form = Screen::Form {
+            title: String::from("F"),
+            fields: vec![],
+            on_submit: 1_u8,
+        };
+        assert_eq!(action_for_key(&form, KeyCode::Enter), Some(1));
+        assert_eq!(action_for_key(&form, KeyCode::Char('x')), None);
+
+        let list = Screen::List {
+            title: String::from("L"),
+            items: vec![
+                ListItem {
+                    label: String::from("a"),
+                    on_select: 10_u8,
+                },
+                ListItem {
+                    label: String::from("b"),
+                    on_select: 20_u8,
+                },
+            ],
+            selected: 1,
+        };
+        assert_eq!(action_for_key(&list, KeyCode::Enter), Some(20));
+        assert_eq!(action_for_key(&list, KeyCode::Esc), None);
+        let empty = Screen::<u8>::List {
+            title: String::new(),
+            items: vec![],
+            selected: 0,
+        };
+        assert_eq!(action_for_key(&empty, KeyCode::Enter), None);
+
+        let confirm = Screen::Confirm {
+            title: String::from("C"),
+            prompt: String::from("?"),
+            on_confirm: 7_u8,
+            on_cancel: 8_u8,
+        };
+        assert_eq!(action_for_key(&confirm, KeyCode::Char('y')), Some(7));
+        assert_eq!(action_for_key(&confirm, KeyCode::Char('n')), Some(8));
+        assert_eq!(action_for_key(&confirm, KeyCode::Enter), None);
+
+        let log = Screen::<u8>::Log {
+            title: String::new(),
+            entries: vec![],
+        };
+        assert_eq!(action_for_key(&log, KeyCode::Enter), None);
+        let table = Screen::<u8>::Table {
+            title: String::new(),
+            headers: vec![],
+            rows: vec![],
+        };
+        assert_eq!(action_for_key(&table, KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn draw_screen_paints_the_snapshot_into_a_ratatui_buffer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let screen = Screen::<u8>::Log {
+            title: String::from("Activity"),
+            entries: vec![String::from("started")],
+        };
+        let mut terminal = Terminal::new(TestBackend::new(24, 3))?;
+        terminal.draw(|frame| draw_screen(frame, &screen))?;
+        terminal.backend().assert_buffer_lines([
+            format!("{:<24}", "=== [Log] Activity ==="),
+            format!("{:<24}", "  001: started"),
+            " ".repeat(24),
+        ]);
+        Ok(())
     }
 
     struct Override(&'static str);

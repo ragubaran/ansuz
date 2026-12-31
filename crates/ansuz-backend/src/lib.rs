@@ -9,6 +9,13 @@
 
 use std::any::TypeId;
 
+// Lets `#[endpoint]` expansions name `::ansuz_backend` inside this crate's own tests.
+extern crate self as ansuz_backend;
+
+pub use ansuz_macros::endpoint;
+
+pub mod guard;
+
 /// Named runtime capability token required by one or more backend endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ServiceCapability {
@@ -102,10 +109,56 @@ impl VerifiedService {
             .iter()
             .find(|e| e.method == method && e.path == path)
             .ok_or(AccessError::UnknownEndpoint)?;
-        match endpoint.access {
-            Access::Public => Ok(()),
-            Access::Requires(permission) if granted.contains(&permission) => Ok(()),
-            Access::Requires(permission) => Err(AccessError::MissingPermission(permission)),
+        check(endpoint.access, granted)
+    }
+
+    /// Like [`Self::authorize`], but takes the concrete request path (`/v1/orders/42`) and matches
+    /// it against the registered templates (`/v1/orders/{id}`). A literal route wins over a
+    /// template, so `/v1/orders/new` is not swallowed by `/v1/orders/{id}`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::authorize`].
+    pub fn authorize_request(
+        &self,
+        method: &str,
+        path: &str,
+        granted: &[&str],
+    ) -> Result<(), AccessError> {
+        let mut candidates = self.endpoints.iter().filter(|e| e.method == method);
+        let endpoint = candidates
+            .clone()
+            .find(|e| e.path == path)
+            .or_else(|| candidates.find(|e| template_matches(e.path, path)))
+            .ok_or(AccessError::UnknownEndpoint)?;
+        check(endpoint.access, granted)
+    }
+}
+
+fn check(access: Access, granted: &[&str]) -> Result<(), AccessError> {
+    match access {
+        Access::Public => Ok(()),
+        Access::Requires(permission) if granted.contains(&permission) => Ok(()),
+        Access::Requires(permission) => Err(AccessError::MissingPermission(permission)),
+    }
+}
+
+/// Matches a concrete path against a route template. `{name}` matches one segment; a trailing
+/// `{*name}` matches the rest of the path.
+fn template_matches(template: &str, concrete: &str) -> bool {
+    let mut want = template.trim_matches('/').split('/');
+    let mut have = concrete.trim_matches('/').split('/');
+    loop {
+        match (want.next(), have.next()) {
+            (None, None) => return true,
+            (Some(w), _) if w.starts_with("{*") => return true,
+            (Some(w), Some(h)) => {
+                let is_param = w.starts_with('{') && w.ends_with('}');
+                if !is_param && w != h {
+                    return false;
+                }
+            }
+            _ => return false,
         }
     }
 }
@@ -235,6 +288,81 @@ mod tests {
                 required_capabilities: vec![],
             })
             .build()
+    }
+
+    #[endpoint(
+        method = "POST",
+        path = "/v1/orders",
+        requires = "orders:write",
+        capabilities(DatabasePool)
+    )]
+    #[allow(dead_code, reason = "only the generated descriptor is exercised")]
+    fn create_order() {}
+
+    #[test]
+    fn endpoint_macro_generates_a_descriptor() {
+        let descriptor = create_order_endpoint();
+        assert_eq!(descriptor.method, "POST");
+        assert_eq!(descriptor.path, "/v1/orders");
+        assert_eq!(descriptor.access, Access::Requires("orders:write"));
+        assert_eq!(
+            descriptor.required_capabilities,
+            vec![ServiceCapability::of::<DatabasePool>()]
+        );
+    }
+
+    #[test]
+    fn authorize_request_matches_templates_and_prefers_literals() -> Result<(), SentinelBootError> {
+        let route = |method, path, access| EndpointDescriptor {
+            method,
+            path,
+            access,
+            required_capabilities: vec![],
+        };
+        let service = ServiceBuilder::new()
+            .register_endpoint(route(
+                "GET",
+                "/v1/orders/{id}",
+                Access::Requires("orders:read"),
+            ))
+            .register_endpoint(route("GET", "/v1/orders/new", Access::Public))
+            .register_endpoint(route(
+                "GET",
+                "/files/{*rest}",
+                Access::Requires("files:read"),
+            ))
+            .register_endpoint(route("GET", "/", Access::Public))
+            .build()?;
+
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/42", &["orders:read"]),
+            Ok(())
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/42", &[]),
+            Err(AccessError::MissingPermission("orders:read"))
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/v1/orders/new", &[]),
+            Ok(())
+        );
+        assert_eq!(
+            service.authorize_request("GET", "/files/a/b/c", &["files:read"]),
+            Ok(())
+        );
+        assert_eq!(service.authorize_request("GET", "/", &[]), Ok(()));
+        for unknown in ["/v1/orders", "/v1/orders/42/items", "/nope"] {
+            assert_eq!(
+                service.authorize_request("GET", unknown, &["orders:read"]),
+                Err(AccessError::UnknownEndpoint),
+                "{unknown}"
+            );
+        }
+        assert_eq!(
+            service.authorize_request("POST", "/v1/orders/42", &["orders:read"]),
+            Err(AccessError::UnknownEndpoint)
+        );
+        Ok(())
     }
 
     #[test]

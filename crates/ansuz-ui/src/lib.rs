@@ -3,7 +3,16 @@
 //! Bridges [`ansuz_core::App`] view models and [`ansuz_core::Screen`] projections to Dioxus/Tauri
 //! targets, and provides a deny-by-default capability guard for commands crossing from the UI into Rust.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "ansuz-ui is a shell: it owns creating render and event contexts"
+)]
+
 use ansuz_core::{App, Effect, EventContext, RenderContext, Screen};
+use std::fmt;
+
+mod screen_view;
+pub use screen_view::ScreenView;
 
 /// A permission capability identifier required by an IPC command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -37,6 +46,19 @@ pub struct CapabilityDeniedError {
     /// Capability that was missing from the manifest (`None` if the command requested zero capabilities).
     pub missing_capability: CapabilityId,
 }
+
+impl fmt::Display for CapabilityDeniedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "command `{}` needs capability `{}`, which is not granted",
+            self.command,
+            self.missing_capability.as_str()
+        )
+    }
+}
+
+impl std::error::Error for CapabilityDeniedError {}
 
 impl CapabilityManifest {
     /// Creates an empty, deny-by-default manifest.
@@ -221,6 +243,18 @@ mod tests {
             }
         );
         assert_eq!(harness.manifest(), &CapabilityManifest::deny_all());
+    }
+
+    #[test]
+    fn denied_error_reads_as_a_sentence_a_tauri_command_can_return() {
+        let err = CapabilityManifest::deny_all()
+            .authorize("sync_remote", CapabilityId::new("net:fetch"))
+            .err()
+            .map(|e| e.to_string());
+        assert_eq!(
+            err.as_deref(),
+            Some("command `sync_remote` needs capability `net:fetch`, which is not granted")
+        );
     }
 
     #[test]
