@@ -12,7 +12,8 @@ Prose is the last resort. Every invariant in this workspace is enforced by compi
    - `crates/ansuz-ui`: Desktop/Web view layer over `ansuz-core`. Must bind every `Action` variant without wildcard match arms.
    - `crates/ansuz-config`: the only crate allowed to depend on `figment`. Read configuration with `ansuz_config::load`, never `std::env::set_var`.
    - `crates/ansuz-data`: the only crate allowed to depend on `sea-orm`; get a `Db` only through `connect_and_migrate`. An app's own data crate is added to the `deny.toml` wrapper lists.
-   - `crates/ansuz-backend`: every `EndpointDescriptor` must set `access` (`Access::Public` or `Access::Requires(..)`).
+   - `crates/ansuz-backend`: declare endpoints with `#[endpoint(method, path, public | requires = "resource:action")]`; every `EndpointDescriptor` must set `access`.
+   - Only shell crates create `RenderContext` or `EventContext`; app code receives them as parameters. Hold an `ansuz_data::Db`, never a raw `sea_orm::DatabaseConnection`.
 3. **Coverage is mandatory**: unit tests cover at least 90% of lines (`cargo cov`). New code ships with its tests; the gate fails the build otherwise.
 4. **Banned footguns** (`Cargo.toml` + `clippy.toml`):
    - `unsafe_code = "forbid"` workspace-wide.
